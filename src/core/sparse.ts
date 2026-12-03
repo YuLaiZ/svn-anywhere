@@ -164,12 +164,17 @@ export async function readLocalSparseNodes(
 }
 
 export async function readSparseListing(
-  svn: string, path: string, options: RunOptions, parent?: { root: SparseNode; revision: number },
+  svn: string, path: string, options: RunOptions,
+  { parent, onLocal }: {
+    parent?: { root: SparseNode; revision: number };
+    onLocal?: (listing: SparseListing) => void;
+  } = {},
 ): Promise<SparseListing> {
   const nodes = await readLocalSparseNodes(svn, path, 'immediates', options);
   const root = nodes.get(path) ?? parent?.root;
   if (!root || root.kind !== 'dir') throw new Error('请选择工作副本内的 SVN 目录');
   if (!nodes.has(path)) nodes.set(path, root);
+  onLocal?.({ root, nodes });
   const remoteRoot = await readRemoteNode(svn, root.url, { ...options, revision: parent?.revision });
   if (remoteRoot.status !== 'present') return { root, nodes, remoteError: remoteRoot.error.message };
   if (remoteRoot.node.repositoryUuid !== root.uuid || remoteRoot.node.kind !== 'dir') {
@@ -178,12 +183,13 @@ export async function readSparseListing(
   const remoteRevision = remoteRoot.node.snapshotRevision;
   const result = await readRemoteDirectory(svn, root.url, { ...options, revision: remoteRevision });
   if (result.status !== 'ready') return { root, nodes, remoteError: result.error.message };
+  const merged = onLocal ? new Map(nodes) : nodes;
   for (const entry of result.listing.entries) {
     const child = lexicalPath(path, entry.name);
     if (dirname(child) !== path) throw new Error('SVN 直属目录查询返回了跨级节点');
-    if (!nodes.has(child)) nodes.set(child, { path: child, kind: entry.kind, depth: null, url: nodeUrl(root.url, path, child), uuid: root.uuid });
+    if (!merged.has(child)) merged.set(child, { path: child, kind: entry.kind, depth: null, url: nodeUrl(root.url, path, child), uuid: root.uuid });
   }
-  return { root, nodes, remoteRevision };
+  return { root, nodes: merged, remoteRevision };
 }
 
 async function inspectProtection(svn: string, root: SparseNode, local: Map<string, SparseNode>, options: RunOptions): Promise<Set<string>> {

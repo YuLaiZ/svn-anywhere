@@ -101,6 +101,7 @@ export interface FormFieldSpec {
 
 export interface FormSpec {
   id: string;
+  scrollKey?: string;
   fields: FormFieldSpec[];
   /** 说明区工具条动作（前缀 chips / 前缀管理 / 历史），意图经 formAction 转发。 */
   tools?: ActionSpec[];

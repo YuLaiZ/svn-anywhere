@@ -1339,7 +1339,8 @@ function renderForm(state: PanelState, locked: boolean): string {
     })
     .join('');
   const toolsBar = tools ? `<div class="message-tools">${tools}</div>` : '';
-  return `<section class="message-block">${fields.join('')}${toolsBar}</section>`;
+  const scroll = form.scrollKey ? ` data-scroll-key="${escapeHtml(form.scrollKey)}"` : '';
+  return `<section class="message-block"${scroll}>${fields.join('')}${toolsBar}</section>`;
 }
 
 /**

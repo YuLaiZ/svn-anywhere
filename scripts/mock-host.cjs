@@ -4500,21 +4500,48 @@ async function main() {
       svn(['add', 'versions/V2.1.9'], seeder);
       svn(['commit', '-m', 'remote new version'], seeder);
 
-      await state.registered.get('svnAnywhere.editDepth')({ fsPath: scope, scheme: 'file' });
-      const panel = [...state.panels].reverse().find((item) => item.viewType.startsWith('svn-anywhere-depth-') && !item.disposed);
-      check('目录右键命令注册并打开 P8', Boolean(panel));
-      if (!panel) throw new Error('P8 面板没有打开');
-      panel.sendReady();
+      const slowSvn = join(lab.lab, 'slow-remote-svn');
+      const remoteStarted = join(lab.lab, 'remote-started');
+      const releaseRemote = join(lab.lab, 'release-remote');
+      writeFileSync(slowSvn, [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  info*file://*)',
+        '    : > "${0%/*}/remote-started"',
+        '    until [ -f "${0%/*}/release-remote" ]; do sleep 0.05; done ;;',
+        'esac',
+        'exec svn "$@"',
+      ].join('\n'), { mode: 0o755 });
+      state.configOverrides = { svnAnywhere: { svnPath: slowSvn } };
+      const opening = state.registered.get('svnAnywhere.editDepth')({ fsPath: scope, scheme: 'file' });
+      let panel;
+      try {
+        check('目录右键命令打开 P8 并开始查询远端', await waitForCond('P8 远端查询启动', () => existsSync(remoteStarted), 40));
+        panel = [...state.panels].reverse().find((item) => item.viewType.startsWith('svn-anywhere-depth-') && !item.disposed);
+        if (!panel) throw new Error('P8 面板没有打开');
+        panel.sendReady();
+        const local = [...panel.webview.posted].reverse().find((message) => message.type === 'render');
+        const checkbox = /<input type="checkbox"[^>]*data-field-id="([^"]+)"[^>]*aria-label="只更新所选 [^"]*\/archive"[^>]*>/.exec(local?.html ?? '');
+        check('远端未返回时已显示可勾选的本地目录，且预览仍在等待', Boolean(checkbox) &&
+          !checkbox[0].includes(' disabled') && local.html.includes('正在查询远端目录') &&
+          /data-intent="previewDepth"[^>]*disabled/.test(local.html));
+        if (checkbox && !checkbox[0].includes(' disabled')) {
+          const posted = panel.webview.posted.length;
+          panel.sendAuto({ kind: 'syncInput', fieldId: checkbox[1], value: 'false', inputRevision: 1 });
+          check('远端查询期间可以调整本地勾选', Boolean(await waitNewRender(panel, '已选 1 个本地目录', posted, 100)));
+        }
+      } finally {
+        writeFileSync(releaseRemote, '');
+        state.configOverrides = undefined;
+        await opening;
+      }
       const first = await waitRender(panel, 'V2.1.9', 600);
       check('远端新增目录与三个操作入口同时可见', Boolean(first) &&
         ['只更新所选', '以后只保留所选', '逐目录设置'].every((text) => first.html.includes(text)));
       if (!first) throw new Error('P8 没有发布首屏');
-      const field = /data-field-id="([^"]+)"[^>]*aria-label="只更新所选 [^"]*\/archive"/.exec(first.html)?.[1];
-      if (!field) throw new Error('没有归档目录的更新选择项');
+      check('远端清单补齐后保留本地勾选，且目录表单具备滚动容器', first.html.includes('已选 1 个本地目录') &&
+        first.html.includes('data-scroll-key="depth-directories-update"'));
       let posted = panel.webview.posted.length;
-      panel.sendAuto({ kind: 'syncInput', fieldId: field, value: 'false', inputRevision: 1 });
-      await waitNewRender(panel, '已选 1 个本地目录', posted, 400);
-      posted = panel.webview.posted.length;
       panel.sendAuto({ kind: 'previewDepth' });
       const preview = await waitNewRender(panel, '确认只更新所选目录', posted, 600);
       const previewId = /data-preview-id="([^"]+)"/.exec(preview?.html ?? '')?.[1];

@@ -102,6 +102,7 @@ class DepthPanel {
   private keepDraft?: Map<string, SparseDepth>;
   private depthDraft = new Map<string, SparseDepth>();
   private busy = false;
+  private readingInitialRemote = false;
   private disposed = false;
   private readAbort?: AbortController;
   private preview?: Preview;
@@ -117,7 +118,7 @@ class DepthPanel {
     this.handle = createPanel('depth-' + randomUUID(), {
       title: strings.command.editDepth + ' · ' + basename(target.targetPath),
       gates: {
-        busy: readActions,
+        busy: [...readActions, { action: 'syncInput' }],
         writeLocked: [...readActions, ...['refresh', 'verifyDepth', 'setDepthTab', 'toggleDepthNode', 'loadDepthRows'].map((action) => ({ action }))],
       },
     }, {
@@ -147,7 +148,16 @@ class DepthPanel {
     this.restriction = registry.writeRestriction(this.target.wcRoot);
     this.saved = registry.pendingForWcRoot(this.target.wcRoot)
       .find((item) => kindOf(item) === 'depth-edit' && item.depthIntent?.scopePath === this.target.targetPath);
-    const result = await readSparseListing(readSvnPath(), this.target.targetPath, svnOptions(signal));
+    if (signal.aborted) return;
+    const scope = this.target.targetPath;
+    const result = await readSparseListing(readSvnPath(), scope, svnOptions(signal), {
+      onLocal: this.listings.has(scope) ? undefined : (listing) => {
+        if (signal.aborted) return;
+        this.listings.set(scope, listing);
+        this.readingInitialRemote = true;
+        this.push();
+      },
+    });
     if (signal.aborted) return;
     const previous = [...this.expanded];
     this.listings.clear();
@@ -172,6 +182,7 @@ class DepthPanel {
       logLine(errorText(error), 'other');
     } finally {
       this.busy = false;
+      this.readingInitialRemote = false;
       this.push();
     }
   }
@@ -202,7 +213,8 @@ class DepthPanel {
     const id = this.idFor(node.path);
     const root = this.listings.get(this.target.targetPath);
     const current = node.depth ? depthText[node.depth] + ' · ' + node.depth : '未检出';
-    const blocked = !!this.restriction || !!this.saved || (this.mode !== 'update' && !!root?.remoteError);
+    const blocked = (this.busy && !(this.readingInitialRemote && this.mode === 'update')) ||
+      !!this.restriction || !!this.saved || (this.mode !== 'update' && root?.remoteRevision === undefined);
     let field: FormFieldSpec;
     if (this.mode === 'depth') {
       const parent = this.listings.get(dirname(node.path))?.root;
@@ -262,6 +274,9 @@ class DepthPanel {
     if (this.disposed) return;
     const listing = this.listings.get(this.target.targetPath);
     const banners: BannerSpec[] = [];
+    if (this.readingInitialRemote) banners.push({
+      id: 'depth-reading-remote', title: '正在查询远端目录', level: 'info',
+    });
     if (listing?.remoteError) banners.push({
       id: 'depth-remote', title: '远端列表不可用，可以查看或只更新已检出的目录',
       detail: listing.remoteError, level: 'warn', dismissable: false,
@@ -305,13 +320,13 @@ class DepthPanel {
       hint: hints[this.mode], banners, confirmDialog,
       tabs: { id: 'depth-tabs', current: this.mode, intent: 'setDepthTab', tabs: (Object.entries(modes)
         .map(([id, label]) => ({ id, label }))) },
-      form: { id: 'depth-directories', busy: this.busy, fields },
+      form: { id: 'depth-directories', scrollKey: 'depth-directories-' + this.mode, busy: this.busy, fields },
       footer: {
         summary, primary: this.restriction?.phase === 'unknown' && this.saved?.operationId === this.restriction.operationId
           ? { id: 'verifyDepth', label: '回扫工作副本' }
           : { id: 'previewDepth', label: this.saved?.phase === 'residue-pending' ? '预览剩余步骤' : '预览变更',
             disabled: !listing || !!this.restriction || (!this.saved && (
-              this.mode !== 'update' ? !!listing.remoteError || (this.mode === 'depth' && !this.depthDraft.size)
+              this.mode !== 'update' ? listing.remoteRevision === undefined || (this.mode === 'depth' && !this.depthDraft.size)
                 : !this.selectedUpdates().size)) },
         secondary: [
           { id: 'refresh', label: listing?.remoteError ? '重试查询' : '刷新状态' },
@@ -329,7 +344,7 @@ class DepthPanel {
     const main = this.listings.get(this.target.targetPath);
     if (!main?.remoteRevision && !isLocal(node)) return;
     const ancestor = main?.remoteRevision === undefined ? undefined : { root: node, revision: main.remoteRevision };
-    const listing = await readSparseListing(readSvnPath(), node.path, svnOptions(signal), ancestor);
+    const listing = await readSparseListing(readSvnPath(), node.path, svnOptions(signal), { parent: ancestor });
     if (!signal?.aborted) {
       this.listings.set(node.path, listing);
       this.expanded.add(node.path);
@@ -367,7 +382,7 @@ class DepthPanel {
         return;
       }
       case 'syncInput': {
-        if (this.busy || this.restriction || this.saved || intent.inputRevision <= this.inputRevision) return;
+        if (intent.inputRevision <= this.inputRevision) return;
         const field = this.fields().find((item) => item.id === intent.fieldId);
         const node = this.forField(intent.fieldId);
         if (!node || !field || field.disabled) return;
