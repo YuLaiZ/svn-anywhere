@@ -9,7 +9,7 @@
  *   runOrThrow/assertSuccess 决定是否中断；
  * - 所有包含命令与 args 的错误消息都经过 redactArgs，--password 不进明文。
  */
-import { workspaceLeasesForCommand } from './workspaceLock';
+import { workspaceLeasesForCommand, workspaceLeasesForOperation } from './workspaceLock';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
@@ -120,6 +120,13 @@ export interface RunOptions {
    * 而不是复用首执行记录器导致命令行失真。
    */
   onCredentialRetry?: (args: string[]) => ((exitCode: number) => void) | void;
+  /**
+   * 显式绑定租约：给出时把该操作登记的租约直接交给子进程，不查写命令白名单，
+   * 也不扫参数。用于可执行文件不是 svn（如 svnmucc）、参数里同时带源与目的
+   * （如 svn export）、或子命令不在白名单里的写命令。未给出时维持按子命令名
+   * 与参数路径反推租约的既有行为。
+   */
+  leaseOperationId?: string;
 }
 
 export interface RunResult {
@@ -199,7 +206,9 @@ function spawnSvn(
     }
     let child: ChildProcess;
     try {
-      const leases = workspaceLeasesForCommand(args, options.cwd);
+      const leases = options.leaseOperationId === undefined
+        ? workspaceLeasesForCommand(args, options.cwd)
+        : workspaceLeasesForOperation(options.leaseOperationId);
       const helper = leases[0]?.helper;
       const descriptors = [...new Set(leases.flatMap((lease) => lease.fds))];
       child = spawn(helper ?? svnPath, helper ? ['run', svnPath, ...args] : args, {
@@ -712,6 +721,34 @@ export async function runOrThrow(
   return runOrThrowWithRunner(svnPath, args, options, run);
 }
 
+/**
+ * 带凭据补录的执行：认证失败时的补录重试与只读重试和 runOrThrow 完全相同，
+ * 区别在命令级失败（非零退出码）不抛错，而是原样返回结果（完整 stdout 与
+ * stderr），由调用方按退出码与输出自行归类、按回读结算。进程没能启动、超时、
+ * 取消等没有结果的失败仍抛 SvnError。
+ *
+ * 需要自己呈现失败或按回读结算的远端命令（锁、切换、合并）必须用它或
+ * runOrThrow：`run` 不消费补录选项，直接用它时没有凭据缓存的远端仓库
+ * 永远不会弹出补录。
+ */
+export async function runWithAuthRetry(svnPath: string, args: string[], options: RunOptions = {}): Promise<RunResult> {
+  return runWithAuthRetryWithRunner(svnPath, args, options, run);
+}
+
+/** runWithAuthRetry 的可注入变体：测试用替身 runner 验证补录决策逻辑。 */
+export async function runWithAuthRetryWithRunner(
+  svnPath: string,
+  args: string[],
+  options: RunOptions,
+  runner: typeof run,
+): Promise<RunResult> {
+  const outcome = await executeWithAuthRetry(svnPath, args, options, runner);
+  if (outcome.result !== undefined) {
+    return outcome.result;
+  }
+  throw outcome.failure;
+}
+
 /** runOrThrow 的可注入变体：测试用替身 runner 验证认证重试决策逻辑。 */
 export async function runOrThrowWithRunner(
   svnPath: string,
@@ -719,6 +756,29 @@ export async function runOrThrowWithRunner(
   options: RunOptions,
   runner: typeof run,
 ): Promise<RunResult> {
+  const outcome = await executeWithAuthRetry(svnPath, args, options, runner);
+  if (outcome.failure !== undefined) {
+    throw outcome.failure;
+  }
+  return outcome.result as RunResult;
+}
+
+/**
+ * 补录重试的执行结果：命令成功时只有 result；以失败结束时有 failure，
+ * 最后一次执行若返回了非零退出码的结果，result 也一并带出。
+ */
+interface AuthRetryOutcome {
+  result?: RunResult;
+  failure?: SvnError;
+}
+
+/** 补录重试与只读重试的共用循环，runOrThrow 与 runWithAuthRetry 都建在它上面。 */
+async function executeWithAuthRetry(
+  svnPath: string,
+  args: string[],
+  options: RunOptions,
+  runner: typeof run,
+): Promise<AuthRetryOutcome> {
   let currentArgs = args;
   let currentOptions = options;
   let authenticated = false;
@@ -731,37 +791,48 @@ export async function runOrThrowWithRunner(
   };
   for (;;) {
     checkCancelled();
+    let settled: RunResult | undefined;
+    let failure: SvnError;
     try {
-      const result = await runner(svnPath, currentArgs, currentOptions);
-      return assertSuccess(result, currentArgs, options.cwd);
+      settled = await runner(svnPath, currentArgs, currentOptions);
+      if (settled.exitCode === 0) {
+        return { result: settled };
+      }
+      // 命令级失败：与 assertSuccess 相同的错误对象，参与下面的补录与只读重试判定。
+      assertSuccess(settled, currentArgs, options.cwd);
+      throw new Error('非零退出码没有被 assertSuccess 拦下');
     } catch (error) {
       if (!(error instanceof SvnError)) throw error;
+      failure = error;
+    }
+    checkCancelled();
+    const authKind = classifyAuthFailure(failure.stderr, options.authScope?.scheme);
+    if (authKind === 'auth' && options.getCredentials && !authenticated) {
+      const credentials = await options.getCredentials(options.authScope);
       checkCancelled();
-      const authKind = classifyAuthFailure(error.stderr, options.authScope?.scheme);
-      if (authKind === 'auth' && options.getCredentials && !authenticated) {
-        const credentials = await options.getCredentials(options.authScope);
-        checkCancelled();
-        if (!credentials) throw error;
-        authenticated = true;
-        const credentialArgs = ['--username', credentials.username, '--password', credentials.password];
-        const separator = args.indexOf('--');
-        currentArgs = separator < 0
-          ? [...args, ...credentialArgs]
-          : [...args.slice(0, separator), ...credentialArgs, ...args.slice(separator)];
-        const onExit = options.onCredentialRetry?.(currentArgs);
-        currentOptions = typeof onExit === 'function' ? { ...options, onExit } : options;
-        continue;
-      }
-      if (!retry || retried || authKind || !isTransientReadFailure(error)) throw error;
+      if (!credentials) return { failure, result: settled };
+      authenticated = true;
+      const credentialArgs = ['--username', credentials.username, '--password', credentials.password];
+      const separator = args.indexOf('--');
+      currentArgs = separator < 0
+        ? [...args, ...credentialArgs]
+        : [...args.slice(0, separator), ...credentialArgs, ...args.slice(separator)];
+      const onExit = options.onCredentialRetry?.(currentArgs);
+      currentOptions = typeof onExit === 'function' ? { ...options, onExit } : options;
+      continue;
+    }
+    if (retry && !retried && !authKind && isTransientReadFailure(failure)) {
       retried = true;
-      retry.onRetry?.(error);
+      retry.onRetry?.(failure);
       try {
         await delay(retry.delayMs ?? 400, undefined, { signal: options.signal });
       } catch (delayError) {
         checkCancelled();
         throw delayError;
       }
+      continue;
     }
+    return { failure, result: settled };
   }
 }
 

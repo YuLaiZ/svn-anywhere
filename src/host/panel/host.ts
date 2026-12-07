@@ -86,6 +86,8 @@ interface PanelEntry {
   readSeq: number;
   /** 已处理的请求 ID：同一请求重复送达直接忽略。 */
   handledRequests: Set<string>;
+  /** 最近投递给视图的瞬时提示（只保留末尾若干条；面板内提示不进渲染状态）。 */
+  toasts: Array<{ level: 'info' | 'error'; message: string }>;
   messageDisposable: vscode.Disposable;
   disposeDisposable: vscode.Disposable;
   /** dispose 之后标记：迟到异步结果静默丢弃。 */
@@ -214,6 +216,7 @@ export function createPanel(
     viewEpoch: 0,
     readSeq: 0,
     handledRequests: new Set(),
+    toasts: [],
     messageDisposable: { dispose: () => {} },
     disposeDisposable: { dispose: () => {} },
     disposed: false,
@@ -379,7 +382,16 @@ function disposeEntry(entry: PanelEntry, panelId: string): void {
   entry.controller.onDispose?.();
 }
 
+/** 瞬时提示在宿主侧保留的条数上限：验收脚本据此核对面板内提示，不无限增长。 */
+const TOAST_HISTORY_LIMIT = 32;
+
 function postToView(entry: PanelEntry, message: HostToViewMessage): void {
+  if (message.type === 'toast') {
+    entry.toasts.push({ level: message.level, message: message.message });
+    if (entry.toasts.length > TOAST_HISTORY_LIMIT) {
+      entry.toasts.shift();
+    }
+  }
   void entry.panel.webview.postMessage(message);
 }
 
@@ -495,13 +507,15 @@ function intentRequiresNode(intent: Intent): intent is Intent & { nodeId: string
     case 'copyBrowserNodeUrl':
     case 'openRemoteNode':
     case 'openHistoryFromBrowser':
+    case 'openBrowserBranchForm':
+    case 'openBrowserDelete':
       return true;
     default:
       return false;
   }
 }
 
-/** 意图引用的 P6/P7 稳定行 ID（历史 revision 行、比较候选行、冲突行）。 */
+/** 意图引用的 P6/P7 稳定行 ID（历史 revision 行、比较候选行、冲突行、属性行）。 */
 function intentRequiresRow(intent: Intent): intent is Intent & { id: string } {
   switch (intent.kind) {
     case 'selectHistoryRevision':
@@ -509,6 +523,9 @@ function intentRequiresRow(intent: Intent): intent is Intent & { id: string } {
     case 'selectCompareCandidate':
     case 'selectConflict':
     case 'copyConflictPath':
+    case 'selectProperty':
+    case 'selectLockFile':
+    case 'queryLock':
       return true;
     // copyHistoryText 不按展示行校验：详情层独立于表格展示前缀存活（缩小
     // 每批条数后详情仍渲染），控制器按稳定 ID 从会话已加载数据解析复制值；
@@ -571,4 +588,60 @@ export function resetPanelRegistry(): void {
     entry.panel.dispose();
   }
   panels.clear();
+}
+
+/* ---------------- 验收脚本编程驱动钩子 ----------------
+ * 真实 Extension Host 的自动化验收经扩展导出的 API 调用以下三个函数：
+ * 读取面板当前会话状态、枚举打开的面板、以编程方式发送视图消息。
+ * 注入的消息走与真实视图完全相同的入站处理（parseViewMessage 校验、
+ * 会话校验、放行表守卫、条目能力校验、控制器分发），不绕过任何宿主防线。
+ */
+
+/** 面板当前状态的只读快照（供验收脚本断言）。 */
+export interface PanelInspection {
+  sessionId: string;
+  revision: number;
+  viewEpoch: number;
+  state: PanelState | undefined;
+  /** 面板最近投递给视图的瞬时提示（按发生顺序，只读副本；切换目标后保留）。 */
+  toasts: Array<{ level: 'info' | 'error'; message: string }>;
+}
+
+/** 读取面板当前状态；面板不存在或已销毁时返回 undefined。 */
+export function inspectPanel(panelId: string): PanelInspection | undefined {
+  const entry = panels.get(panelId);
+  if (!entry || entry.disposed) {
+    return undefined;
+  }
+  return {
+    sessionId: entry.sessionId,
+    revision: entry.revision,
+    viewEpoch: entry.viewEpoch,
+    state: entry.state,
+    toasts: entry.toasts.map((toast) => ({ ...toast })),
+  };
+}
+
+/** 当前打开着的面板的 panelId 列表（已销毁的条目不列入）。 */
+export function panelIds(): string[] {
+  const ids: string[] = [];
+  for (const [panelId, entry] of panels) {
+    if (!entry.disposed) {
+      ids.push(panelId);
+    }
+  }
+  return ids;
+}
+
+/**
+ * 以编程方式发送一条视图消息，走与真实视图完全相同的入站处理。
+ * 消息形状必须满足 parseViewMessage 的全部要求（协议版本、sessionId、
+ * requestId、意图形状）；面板不存在或已销毁时抛出明确错误。
+ */
+export function injectViewMessage(panelId: string, message: ViewToHostMessage): Promise<void> {
+  const entry = panels.get(panelId);
+  if (!entry || entry.disposed) {
+    return Promise.reject(new Error(`面板不存在或已销毁，无法注入视图消息：${panelId}`));
+  }
+  return handleViewMessage(entry, message);
 }

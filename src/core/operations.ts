@@ -20,10 +20,14 @@
  *   单项/批量 resolve），固定意图经 BeginOperationParams 一次写入，重启
  *   分诊 prepared/running → unknown，不进入 M1 的 failed-unconfirmed
  *   安全重跑分支。
+ * - 新增类别与仓库键：kind property/lock/merge/switch/repo-write/export 与第二种
+ *   互斥键（仓库键 `repo:<UUID>`，lockKeyKind=repo）。路径键沿用路径
+ *   包含关系判定重叠；仓库键只与同一仓库键冲突，不参与路径包含判定。
+ *   旧记录没有 lockKeyKind，读取时按路径键兜底。
  */
 import { join } from 'node:path';
 import {
-  FileOperationStore, WorkspaceLocks, overlappingWorkspaces, registerWorkspaceLease,
+  FileOperationStore, WorkspaceLocks, isRepoLockKey, overlappingWorkspaces, registerWorkspaceLease,
   registerWorkspaceLeaseAlias, releaseWorkspaceLease,
 } from './workspaceLock';
 import type { ConflictKind } from './conflict';
@@ -45,7 +49,10 @@ export type OperationPhase =
  * 操作类别（M4）：恢复分诊与限制矩阵的维度。
  * checkout = 检出/续检；import = 导入；vacuum = 磁盘清理（P4）；
  * commit/ignore = M2 提交面板/忽略面板；update/cleanup/daily = M1 日常命令；
- * history-update = P6 更新到指定 revision（M4）；resolve = P7 冲突解决（M4）。
+ * history-update = P6 更新到指定 revision（M4）；resolve = P7 冲突解决（M4）；
+ * relocate = 重定位（M1）；depth-edit = P8 深度编辑（M5）；
+ * property = 属性编辑、lock = 文件锁、merge = 合并、
+ * switch = 切换工作副本、repo-write = 分支与标签的远端写入、export = 导出目录。
  * 旧记录无 kind 字段，读取时按 commit 兜底（kindOf）。
  */
 export type OperationKind =
@@ -60,7 +67,16 @@ export type OperationKind =
   | 'history-update'
   | 'resolve'
   | 'relocate'
-  | 'depth-edit';
+  | 'depth-edit'
+  | 'property'
+  | 'lock'
+  | 'merge'
+  | 'switch'
+  | 'repo-write'
+  | 'export';
+
+/** 互斥键种类：路径键按路径包含关系判定重叠，仓库键只与同一仓库键冲突。 */
+export type LockKeyKind = 'path' | 'repo';
 
 /** P2 单属性提交的属性载荷：原始/待提交属性的存在与值（值按行原样保留）。 */
 export interface PropertyRecord {
@@ -173,6 +189,70 @@ export interface DepthOperationProgress {
   dispatching?: number;
 }
 
+/**
+ * 带固定意图的各类别（随 begin 一次写入，此后不可变）。只保存恢复与回读
+ * 所需的身份：不含凭据、文件内容与属性值。
+ */
+
+/** 属性编辑：设置或删除一个属性。目标值只记字节数与摘要。 */
+export interface PropertyEditIntent {
+  /** 目标相对副本根的路径。 */
+  targetRelPath: string;
+  name: string;
+  action: 'set' | 'del';
+  /** 实际写入的字节数与 SHA-256 摘要（action=del 时缺省）。 */
+  valueBytes?: number;
+  valueDigest?: string;
+}
+
+/** 文件锁：lock / unlock，steal 与 forceUnlock 以 force 标记。 */
+export interface LockIntent {
+  targetRelPath: string;
+  /** 目标文件的完整 URL（编码形态）。 */
+  fileUrl: string;
+  action: 'lock' | 'unlock';
+  force: boolean;
+  /** 确认时读到的远端令牌；远端无锁或本副本无令牌时缺省。 */
+  remoteToken?: string;
+  comment?: string;
+}
+
+/** 合并：源 URL、peg revision 与范围参数（方向由范围参数的先后表达）。 */
+export interface MergeIntent {
+  targetRelPath: string;
+  sourceUrl: string;
+  sourcePegRevision: number;
+  /** 方式与范围：auto 为空数组，范围与单修订保留原始的两个参数。 */
+  rangeArgs: string[];
+  direction: 'forward' | 'reverse';
+}
+
+/** 切换：原 URL、目标 URL 与固定 revision。 */
+export interface SwitchIntent {
+  targetRelPath: string;
+  sourceUrl: string;
+  targetUrl: string;
+  pinnedRevision: number;
+}
+
+/** 分支与标签的远端写入：仓库根 URL、动作、源与目标、数字基线。 */
+export interface RepoWriteIntent {
+  repositoryRootUrl: string;
+  action: 'cp' | 'rm';
+  sourceUrl?: string;
+  sourceRevision?: number;
+  targetUrl: string;
+  /** 用户确认时读到的仓库 revision，svnmucc -r 只接受数字。 */
+  baseRevision: number;
+}
+
+/** 导出：源目录与目的路径，是否带覆盖。 */
+export interface ExportIntent {
+  sourcePath: string;
+  destinationPath: string;
+  overwrite: boolean;
+}
+
 /** 持久化的操作记录。不含密码/凭据。M3/M4 新增字段一律可选（旧记录没有）。 */
 export interface OperationRecord {
   operationId: string;
@@ -233,6 +313,21 @@ export interface OperationRecord {
   outcome?: 'merged';
   /** 仅 import：确认提交的 revision（成功路径证据检查或 unknown 核实，经 markPhase 写入）。 */
   resolvedRevision?: number;
+  /* ---------------- 新增字段（同经 BeginOperationParams 一次写入） ---------------- */
+  /** 互斥键种类：缺省为路径键；旧记录没有此字段，按路径键读取。 */
+  lockKeyKind?: LockKeyKind;
+  /** 仅 property：属性编辑的固定意图。 */
+  propertyIntent?: PropertyEditIntent;
+  /** 仅 lock：文件锁的固定意图。 */
+  lockIntent?: LockIntent;
+  /** 仅 merge：合并的固定意图。 */
+  mergeIntent?: MergeIntent;
+  /** 仅 switch：切换的固定意图。 */
+  switchIntent?: SwitchIntent;
+  /** 仅 repo-write：远端分支与标签写入的固定意图。 */
+  repoWriteIntent?: RepoWriteIntent;
+  /** 仅 export：导出的固定意图。 */
+  exportIntent?: ExportIntent;
 }
 
 /** 持久化接口：宿主注入实现；写失败须抛错，调用方据此不发起提交。 */
@@ -251,6 +346,17 @@ export function kindOf(record: Pick<OperationRecord, 'kind'>): OperationKind {
 export function lockKeyOf(record: Pick<OperationRecord, 'lockKey' | 'wcRoot'>): string {
   return record.lockKey ?? record.wcRoot;
 }
+
+/** 互斥键种类：记录带 lockKeyKind 时以它为准，否则按前缀识别，其余为路径键。 */
+export function lockKeyKindOf(record: Pick<OperationRecord, 'lockKey' | 'wcRoot' | 'lockKeyKind'>): LockKeyKind {
+  if (record.lockKeyKind) return record.lockKeyKind;
+  return isRepoLockKey(lockKeyOf(record)) ? 'repo' : 'path';
+}
+
+/** 带固定意图的六种类别：出口都是 finalizeOperation，首载时残留的 prepared/running 折算为 unknown。 */
+const FIXED_INTENT_KINDS: ReadonlySet<OperationKind> = new Set<OperationKind>([
+  'property', 'lock', 'merge', 'switch', 'repo-write', 'export',
+]);
 
 /**
  * checkout 的互斥锁键：父目录与子目录名经路径归一拼接（path.join），
@@ -278,6 +384,13 @@ const WRITE_RESTRICTED_PHASES: Readonly<Record<OperationKind, ReadonlySet<Operat
   daily: new Set(['running', 'unknown']),
   relocate: new Set(['running', 'unknown']),
   'depth-edit': new Set(['prepared', 'running', 'unknown']),
+  // 这六类写操作：语义与 daily 一致，结果未决时 unknown 冻结。
+  property: new Set(['running', 'unknown']),
+  lock: new Set(['running', 'unknown']),
+  merge: new Set(['running', 'unknown']),
+  switch: new Set(['running', 'unknown']),
+  'repo-write': new Set(['running', 'unknown']),
+  export: new Set(['running', 'unknown']),
 };
 
 /** kind → 在途相位集合（进程内运行登记与首载陈旧化分诊的判定口径）。 */
@@ -294,6 +407,12 @@ const RUNNING_PHASES: Readonly<Record<OperationKind, ReadonlySet<OperationPhase>
   daily: new Set(['prepared', 'running']),
   relocate: new Set(['prepared', 'running']),
   'depth-edit': new Set(['prepared', 'running']),
+  property: new Set(['prepared', 'running']),
+  lock: new Set(['prepared', 'running']),
+  merge: new Set(['prepared', 'running']),
+  switch: new Set(['prepared', 'running']),
+  'repo-write': new Set(['prepared', 'running']),
+  export: new Set(['prepared', 'running']),
 };
 
 /** kind → begin busy 拦截口径（active 收窄维度）= 在途相位 ∪ 限制写相位。 */
@@ -314,6 +433,12 @@ const BUSY_PHASES: Readonly<Record<OperationKind, ReadonlySet<OperationPhase>>> 
   daily: new Set(['prepared', 'running', 'unknown']),
   relocate: new Set(['prepared', 'running', 'unknown']),
   'depth-edit': new Set(['prepared', 'running', 'unknown']),
+  property: new Set(['prepared', 'running', 'unknown']),
+  lock: new Set(['prepared', 'running', 'unknown']),
+  merge: new Set(['prepared', 'running', 'unknown']),
+  switch: new Set(['prepared', 'running', 'unknown']),
+  'repo-write': new Set(['prepared', 'running', 'unknown']),
+  export: new Set(['prepared', 'running', 'unknown']),
 };
 
 /** markPhase patch 按 kind 的可变字段白名单（M2 基础集合 + import 增量）。 */
@@ -335,6 +460,14 @@ const PATCHABLE_FIELDS: Readonly<Record<OperationKind, ReadonlySet<string>>> = {
   resolve: new Set(),
   relocate: new Set(),
   'depth-edit': new Set(['depthProgress']),
+  // 这六类写操作：固定意图随 begin 一次写入，此后不可变；白名单与 daily 一致，
+  // 它们的调用点不使用其中的字段。
+  property: new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
+  lock: new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
+  merge: new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
+  switch: new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
+  'repo-write': new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
+  export: new Set(['knownRevisions', 'tempWcPath', 'baseRevision', 'committedPaths']),
 };
 
 /** 该记录是否限制同一互斥键上的新写操作（按 kind×phase 矩阵判定）。 */
@@ -409,6 +542,17 @@ export interface BeginOperationParams {
   historyUpdateIntent?: HistoryUpdateIntent;
   /** 仅 resolve：冲突解决的固定意图（单项与批量父任务共用）。 */
   resolveIntent?: ResolveIntent;
+  /* ---------------- 新增接口：键种类与各类别的固定意图，同经 begin 一次写入。 ---------------- */
+  /**
+   * 互斥键种类。缺省为路径键；lockKey 是仓库键时必须显式传 repo。
+   */
+  lockKeyKind?: LockKeyKind;
+  propertyIntent?: PropertyEditIntent;
+  lockIntent?: LockIntent;
+  mergeIntent?: MergeIntent;
+  switchIntent?: SwitchIntent;
+  repoWriteIntent?: RepoWriteIntent;
+  exportIntent?: ExportIntent;
 }
 
 /**
@@ -483,7 +627,7 @@ export class OperationRegistry {
 
   private takeLease(record: OperationRecord): boolean {
     if (!this.locks || this.heldLeases.has(record.operationId)) return true;
-    const lease = this.locks.acquire(lockKeyOf(record));
+    const lease = this.locks.acquire(lockKeyOf(record), lockKeyKindOf(record));
     if (!lease) return false;
     registerWorkspaceLease(record.operationId, lease);
     this.heldLeases.add(record.operationId);
@@ -495,8 +639,16 @@ export class OperationRegistry {
     if (this.heldLeases.delete(operationId)) releaseWorkspaceLease(operationId);
   }
 
+  /**
+   * 查询键与记录的互斥键是否重叠。双方都是路径键时按路径包含关系判定；
+   * 任一方是仓库键时只比较是否相等——仓库键不是路径，交给路径重叠判定会把它
+   * 拼进当前工作目录。仓库键记录因此不会命中任何按副本路径发起的查询。
+   */
   private conflicts(key: string, record: OperationRecord): boolean {
-    return key === lockKeyOf(record) || (!!this.locks && overlappingWorkspaces(key, lockKeyOf(record)));
+    const other = lockKeyOf(record);
+    if (key === other) return true;
+    if (!this.locks || lockKeyKindOf(record) === 'repo' || isRepoLockKey(key)) return false;
+    return overlappingWorkspaces(key, other);
   }
 
   /** 在取得内核锁后读取其他窗口的未决结果。 */
@@ -540,7 +692,8 @@ export class OperationRegistry {
           kind === 'import' ||
           kind === 'vacuum' ||
           kind === 'history-update' ||
-          kind === 'resolve'
+          kind === 'resolve' ||
+          FIXED_INTENT_KINDS.has(kind)
         ) {
           // M3/M4 终态收口的残留清理（幂等）：终态记录不保留在 globalState。
           await this.store.remove(record.operationId);
@@ -623,6 +776,14 @@ export class OperationRegistry {
       pristineBefore: params.pristineBefore,
       historyUpdateIntent: params.historyUpdateIntent,
       resolveIntent: params.resolveIntent,
+      // 未显式给出键种类时按前缀识别，旧调用点不传 lockKey 则保持路径键。
+      lockKeyKind: params.lockKeyKind ?? (params.lockKey !== undefined && isRepoLockKey(params.lockKey) ? 'repo' : undefined),
+      propertyIntent: params.propertyIntent,
+      lockIntent: params.lockIntent,
+      mergeIntent: params.mergeIntent,
+      switchIntent: params.switchIntent,
+      repoWriteIntent: params.repoWriteIntent,
+      exportIntent: params.exportIntent,
     };
     this.starting.set(key, record);
     let started = false;
@@ -930,7 +1091,7 @@ export async function initializeOperationStore(
     const migrated = new Set(memento.get<string[]>(OPERATIONS_KEY + '.migrated', []));
     for (const record of legacy) {
       if (migrated.has(record.operationId)) continue;
-      const lease = locks.acquire(lockKeyOf(record));
+      const lease = locks.acquire(lockKeyOf(record), lockKeyKindOf(record));
       if (!lease) continue;
       try {
         if (!(await store.load()).some((item) => item.operationId === record.operationId)) await store.save(record);

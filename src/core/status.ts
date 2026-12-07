@@ -54,9 +54,6 @@ const parser = new XMLParser({
   isArray: (name) => name === 'entry' || name === 'changelist' || name === 'target',
 });
 
-/** 不进面板/展示的条目：svn 默认参数不输出 ignored；external 在入口单独收集。 */
-const HIDDEN_ITEMS = new Set(['ignored', 'external']);
-
 function toNumber(value: unknown): number | undefined {
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
@@ -77,8 +74,10 @@ export function commitableEntries(result: StatusResult): StatusEntry[] {
 
 /** 解析 `svn status --xml` 输出；结构异常时按空结果处理，不抛解析异常。
  * 多目标调用时 SVN 输出多个 <target> 元素，条目分别挂各自的 target；
- * <changelist> 容器与 <target> 平级、跨目标收拢分组条目。 */
-export function parseStatusXml(xml: string): StatusResult {
+ * <changelist> 容器与 <target> 平级、跨目标收拢分组条目。
+ * keepIgnored 保留被忽略的条目：svn 平时不输出它们，但显式指定的目标自身
+ * 被忽略时会回显一条 `item="ignored"`，需要据此判定目标状态的调用方要打开。 */
+export function parseStatusXml(xml: string, options: { keepIgnored?: boolean } = {}): StatusResult {
   const parsed = parser.parse(xml) as {
     status?: {
       target?: StatusXmlTarget | StatusXmlTarget[];
@@ -101,13 +100,13 @@ export function parseStatusXml(xml: string): StatusResult {
         externals.push(entry.path);
         continue;
       }
-      pushEntry(entries, entry, null);
+      pushEntry(entries, entry, null, options.keepIgnored === true);
     }
   }
   for (const group of parsed.status?.changelist ?? []) {
     for (const entry of group.entry ?? []) {
       // changelist 名称保留 XML 原值（含首尾空格），不 trim。
-      pushEntry(entries, entry, typeof group.name === 'string' ? group.name : null);
+      pushEntry(entries, entry, typeof group.name === 'string' ? group.name : null, options.keepIgnored === true);
     }
   }
   // 单目标行为不变；多目标的 targetPath 用于状态报告标题，拼接展示。
@@ -145,9 +144,13 @@ function isXmlTrue(value: string | boolean | undefined): boolean {
   return value === true || value === 'true';
 }
 
-function pushEntry(entries: StatusEntry[], entry: StatusXmlEntry, changelist: string | null): void {
+function pushEntry(entries: StatusEntry[], entry: StatusXmlEntry, changelist: string | null, keepIgnored: boolean): void {
   const wcStatus = entry['wc-status'];
-  if (!entry.path || !wcStatus?.item || HIDDEN_ITEMS.has(wcStatus.item)) {
+  if (!entry.path || !wcStatus?.item) {
+    return;
+  }
+  // external 不进条目（边界目录单独记录）；ignored 只在调用方要求时保留。
+  if (wcStatus.item === 'external' || (wcStatus.item === 'ignored' && !keepIgnored)) {
     return;
   }
   entries.push({
@@ -166,6 +169,8 @@ function pushEntry(entries: StatusEntry[], entry: StatusXmlEntry, changelist: st
 export interface RunStatusOptions extends RunOptions {
   /** 追加 `--ignore-externals`：保留 external 边界但不输出其内部变更。 */
   ignoreExternals?: boolean;
+  /** 解析时保留被忽略的条目（显式指定的目标自身被忽略时 svn 会回显它）。 */
+  keepIgnored?: boolean;
 }
 
 /** 对目标路径执行 `svn status --xml` 并解析。target 须经 escapePeg 转义；
@@ -175,9 +180,9 @@ export async function runStatus(
   target: string | string[],
   options: RunStatusOptions = {},
 ): Promise<StatusResult> {
-  const { ignoreExternals, ...runOptions } = options;
+  const { ignoreExternals, keepIgnored, ...runOptions } = options;
   const targets = typeof target === 'string' ? [target] : target;
   const args = ['status', '--xml', ...(ignoreExternals ? ['--ignore-externals'] : []), ...targets.map(escapePeg)];
   const result = await runOrThrow(svnPath, args, runOptions);
-  return parseStatusXml(result.stdout);
+  return parseStatusXml(result.stdout, { keepIgnored });
 }

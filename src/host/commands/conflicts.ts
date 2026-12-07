@@ -16,6 +16,8 @@
  * panels/conflicts.ts 实现）。
  */
 import * as vscode from 'vscode';
+import { type MergeConflictContext } from '../../core/merging';
+import { type SwitchConflictContext } from '../../core/switching';
 import { findWorkingCopy } from '../../core/workspace';
 import { format, strings } from '../i18n';
 import { logLine } from '../output';
@@ -31,7 +33,13 @@ import { pickTargetFsPath } from './target';
  * - local：资源管理器/编辑器/命令面板入口，范围是工作副本根；
  * - update：P6 更新任务交接，范围是本次更新目标路径（任务范围），
  *   taskContext 只承载面板顶部展示用的更新上下文（请求 revision、
- *   更新前 BASE、回读节点 BASE 等），冲突集合由真实扫描重新读取。
+ *   更新前 BASE、回读节点 BASE 等），冲突集合由真实扫描重新读取；
+ * - merge：合并任务交接，范围是合并目标目录，context 是合并的展示
+ *   上下文（来源 URL、合并方式与各段范围）；
+ * - switch：切换任务交接，范围是所切目录，context 是切换的展示上下文
+ *   （原 URL、目标 URL 与固定 revision）。
+ * 两种新上下文同样只用于面板顶部展示，冲突集合仍由冲突面板自行扫描；合并
+ * 交接带 forceScan，打开时跳过会话缓存重新扫描。
  */
 export type ConflictOpenTarget =
   | {
@@ -49,6 +57,27 @@ export type ConflictOpenTarget =
     scopeRelPath: string;
     /** 更新任务上下文（阶段 6 定义形状；面板只展示，不据此伪造冲突）。 */
     taskContext?: unknown;
+  }
+  | {
+    source: 'merge';
+    wcRoot: string;
+    /** 合并目标目录（工作副本相对路径）。 */
+    scopeRelPath: string;
+    /** 合并展示上下文（形状见 core 的 MergeConflictContext；面板按校验结果决定是否展示）。 */
+    context?: MergeConflictContext;
+    /**
+     * 打开时跳过该作用域的会话缓存，按真实 SVN 重新扫描。合并刚产生的
+     * 冲突可能被上次的扫描快照掩盖（面板开着，或上次扫过同一作用域）。
+     */
+    forceScan?: boolean;
+  }
+  | {
+    source: 'switch';
+    wcRoot: string;
+    /** 所切目录（工作副本相对路径）。 */
+    scopeRelPath: string;
+    /** 切换展示上下文（形状见 core 的 SwitchConflictContext；面板按校验结果决定是否展示）。 */
+    context?: SwitchConflictContext;
   };
 
 /** P7 面板打开器：由面板控制器注入（本入口只负责解析与交接）。 */

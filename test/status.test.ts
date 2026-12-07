@@ -78,6 +78,18 @@ describe('parseStatusXml', () => {
     expect(result.entries.map((e) => e.path)).toEqual(['src/a.txt']);
   });
 
+  it('keepIgnored 保留被忽略的条目（显式指定的目标自身被忽略时用）；external 始终不进条目', () => {
+    const xml = `<status><target path=".">
+<entry path="."><wc-status item="ignored" props="none"></wc-status></entry>
+<entry path="vendor/lib"><wc-status item="external" props="none"></wc-status></entry>
+<entry path="src/a.txt"><wc-status item="modified" props="none"></wc-status></entry>
+</target></status>`;
+    const kept = parseStatusXml(xml, { keepIgnored: true });
+    expect(kept.entries.map((e) => [e.path, e.wcStatus])).toEqual([['.', 'ignored'], ['src/a.txt', 'modified']]);
+    expect(kept.externals).toEqual(['vendor/lib']);
+    expect(parseStatusXml(xml).entries.map((e) => e.path)).toEqual(['src/a.txt']);
+  });
+
   it('树冲突条目保留原词；结构异常输入不抛解析异常', () => {
     const conflict = parseStatusXml(`<status><target path=".">
 <entry path="sub"><wc-status item="added" props="none" copied="true" tree-conflicted="true"></wc-status></entry>

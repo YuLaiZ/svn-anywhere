@@ -19,7 +19,7 @@ import type {
   TableRowSpec,
   TableSpec,
 } from '../src/host/panel/state';
-import { createP6Gates, createP7Gates, allowedActions } from '../src/host/panel/gates';
+import { createLocksPanelGates, createP6Gates, createP7Gates, allowedActions } from '../src/host/panel/gates';
 import { strings, format } from '../src/host/i18n';
 
 function baseState(patch: Partial<PanelState> = {}): PanelState {
@@ -2314,5 +2314,184 @@ describe('render：占用态页脚/横幅/确认框按放行表同源禁用', ()
     expect(buttonTag(html, 'resolveUnknown')).not.toContain(' disabled');
     expect(buttonTag(html, 'bannerAction', 'viewTaskLog')).not.toContain(' disabled');
     expect(buttonTag(html, 'dismissBanner')).not.toContain(' disabled');
+  });
+});
+
+describe('render：详情表单段（kind: form）', () => {
+  /** 主从布局 + form 详情段的基础状态。 */
+  function formDetailState(sections: DetailSectionSpec[]): PanelState {
+    return baseState({
+      layout: { layout: 'master-detail', masterLabel: '属性', detailLabel: '编辑' },
+      detail: { title: 'p-note', sections },
+    });
+  }
+
+  it('form 段渲染出与既有表单结构一致的字段（label、错误、帮助与禁用）', () => {
+    const html = render(formDetailState([
+      {
+        kind: 'form',
+        heading: '编辑属性',
+        form: {
+          id: 'property-editor',
+          busy: false,
+          fields: [
+            { id: 'prop-name', label: '名称', value: 'p-note', type: 'text', disabled: true },
+            {
+              id: 'prop-value', label: '值', value: '第一行\n<b>&', type: 'textarea',
+              placeholder: '', help: '保存时保持原换行。',
+            },
+            { id: 'prop-value-err', label: '含错误', value: 'x', type: 'text', error: '取值非法' },
+            { id: 'prop-toggle', label: '启用', value: 'true', type: 'checkbox' },
+          ],
+        },
+      },
+    ]));
+    // 结构与既有表单一致：message-block/message-row/label/data-field-id。
+    expect(html).toContain('class="message-block"');
+    expect(html).toContain('class="message-label"');
+    expect(html).toContain('<h2>编辑属性</h2>');
+    expect(html).toContain('data-field-id="prop-name"');
+    // 名称字段禁用。
+    expect(html).toMatch(/value="p-note" data-field-id="prop-name"[^>]*disabled/);
+    // 多行值渲染为 textarea 内容并转义。
+    expect(html).toContain('>第一行\n&lt;b&gt;&amp;</textarea>');
+    // 声明显式 placeholder 后 help 渲染为字段下方的帮助文字。
+    expect(html).toContain('<p class="muted">保存时保持原换行。</p>');
+    // 错误与勾选字段沿用既有结构。
+    expect(html).toContain('class="field-error">取值非法');
+    expect(html).toMatch(/type="checkbox"[^>]*checked/);
+  });
+
+  it('form 段textarea 未声明 placeholder 时维持 help 兼作占位的既有行为', () => {
+    const html = render(formDetailState([
+      {
+        kind: 'form',
+        form: {
+          id: 'm',
+          busy: false,
+          fields: [{ id: 'message', label: '说明', value: '', type: 'textarea', help: '填写说明' }],
+        },
+      },
+    ]));
+    expect(html).toContain('placeholder="填写说明"');
+    expect(html).not.toContain('<p class="muted">填写说明</p>');
+  });
+
+  it('form 段 select 字段渲染选项与选中态（仓库写入表单的操作/父目录下拉）', () => {
+    const html = render(formDetailState([
+      {
+        kind: 'form',
+        heading: '创建分支 / 标签',
+        form: {
+          id: 'browse-branch-form',
+          busy: false,
+          fields: [
+            {
+              id: 'browse-branch-action',
+              label: '操作',
+              value: 'tag',
+              type: 'select',
+              options: [
+                { value: 'branch', label: '分支' },
+                { value: 'tag', label: '标签' },
+              ],
+            },
+            {
+              id: 'browse-branch-parent',
+              label: '目标父目录',
+              value: 'releases',
+              type: 'select',
+              disabled: true,
+              options: [
+                { value: 'branches', label: 'branches' },
+                { value: 'releases', label: 'releases' },
+              ],
+            },
+          ],
+        },
+      },
+    ]));
+    // 下拉控件绑定稳定字段 ID，选中项按 value 渲染 selected，禁用沿用。
+    expect(html).toContain('data-field-id="browse-branch-action"');
+    expect(html).toContain('data-field-id="browse-branch-parent"');
+    expect(html).toContain('<option value="branch">分支</option>');
+    expect(html).toContain('<option value="tag" selected>标签</option>');
+    expect(html).toMatch(/<select [^>]*data-field-id="browse-branch-parent"[^>]*disabled/);
+  });
+});
+
+describe('render：文件锁面板（表格选中、详情动作与放行表）', () => {
+  /** 文件锁面板的表格 + 详情动作基础状态（结构与 lockModel 的派生输出一致）。 */
+  function lockPanelState(patch: Partial<PanelState> = {}): PanelState {
+    const rows: TableRowSpec[] = [
+      { id: 'a.txt', cells: { name: 'a.txt', localToken: '无', remote: '未锁定' }, selected: true, selectionLabel: '查看 a.txt' },
+      { id: 'b.txt', cells: { name: 'b.txt', localToken: '有', remote: '本地有锁，待核实' } },
+    ];
+    return baseState({
+      layout: { layout: 'master-detail', masterLabel: '文件', detailLabel: '锁详情' },
+      table: {
+        id: 'lock-file-list',
+        columns: [
+          { key: 'name', label: '名称' },
+          { key: 'localToken', label: '本地令牌' },
+          { key: 'remote', label: '远端状态' },
+        ],
+        sort: { key: 'name', direction: 'asc' },
+        pagination: { page: 1, pageSize: 2, total: 2, pageCount: 1 },
+        rows,
+        rowSelectIntent: 'selectLockFile',
+        empty: { title: '没有直属文件' },
+      },
+      detail: {
+        title: 'a.txt',
+        id: 'a.txt',
+        sections: [
+          {
+            kind: 'form',
+            form: {
+              id: 'lock-comment-editor',
+              busy: false,
+              fields: [{ id: 'lock-comment', label: '加锁备注', value: '', type: 'textarea', placeholder: '', help: '备注随锁保存到仓库，可留空。' }],
+            },
+          },
+          { kind: 'actions', actions: [{ id: 'lockFile', label: '锁定文件' }] },
+        ],
+      },
+      ...patch,
+    });
+  }
+
+  it('锁表格行渲染 selectLockFile 行选中意图（data-row-id 即条目 ID）', () => {
+    const html = render(lockPanelState());
+    expect(html).toContain('data-intent="selectLockFile" data-focus="table-row-a.txt"');
+    expect(html).toContain('data-row-id="b.txt"');
+    // 选中行带 selected 样式。
+    expect(html).toMatch(/<tr data-row-id="a\.txt" class="selected"/);
+  });
+
+  it('详情动作段渲染锁定动作并绑定详情行 ID；无 detail.id 时无参转发', () => {
+    const html = render(lockPanelState());
+    expect(html).toContain('data-intent="lockFile"');
+    expect(html).toContain('data-row-id="a.txt"');
+    // 备注字段经 syncInput 通道。
+    expect(html).toContain('data-field-id="lock-comment"');
+  });
+
+  it('占用态按放行表禁用：busy 帧中锁动作未放行即禁用，放行的选中行保持可交互', () => {
+    const html = render(lockPanelState({
+      busy: true,
+      gate: { busy: ['syncInput', 'selectLockFile', 'dismissBanner', 'closePanel'], writeLocked: [] },
+    }));
+    expect(html).toMatch(/data-intent="lockFile"[^>]*disabled/);
+    // 行选中在放行集内：行不注入禁用。
+    expect(html).not.toMatch(/data-intent="selectLockFile"[^>]*disabled/);
+  });
+
+  it('createLocksPanelGates：busy 放行输入/选中/横幅/关闭，writeLocked 另放行重新读取', () => {
+    const gates = createLocksPanelGates();
+    expect(allowedActions(gates.busy).sort()).toEqual(['closePanel', 'dismissBanner', 'selectLockFile', 'syncInput']);
+    expect(allowedActions(gates.writeLocked).sort()).toEqual(['closePanel', 'dismissBanner', 'refresh', 'selectLockFile', 'syncInput']);
+    // busy 行不放行 refresh（重读会与在途命令交错）。
+    expect(allowedActions(gates.busy)).not.toContain('refresh');
   });
 });

@@ -107,7 +107,7 @@ vi.mock('vscode', () => ({
   },
 }));
 
-import { createPanel, panelHtmlTemplate, resetPanelRegistry } from '../src/host/panel/host';
+import { createPanel, injectViewMessage, inspectPanel, panelHtmlTemplate, panelIds, resetPanelRegistry } from '../src/host/panel/host';
 import { createP3Gates, createP4Gates, createP5Gates, createP6Gates, createP7Gates } from '../src/host/panel/gates';
 import type { LazyTreeSpec, ListSpec, PanelState, TableSpec } from '../src/host/panel/state';
 
@@ -748,6 +748,105 @@ describe('panelHtmlTemplate', () => {
     expect(html).toContain('img-src wv-src: data:');
     expect(html).toContain("style-src wv-src: 'unsafe-inline'");
     expect(html).not.toMatch(/connect-src|http:/);
+  });
+});
+
+/* ---------------- 验收脚本编程驱动钩子 ---------------- */
+
+describe('inspectPanel / panelIds / injectViewMessage', () => {
+  const listState = (sessionId: string) => state({
+    sessionId,
+    list: {
+      id: 'l',
+      columns: [],
+      rows: [{ id: 'a.ts', cells: { path: 'a.ts', status: 'modified' } }],
+      selection: { total: 1, visible: 1, hidden: 0 },
+      empty: { title: 'e' },
+    },
+  });
+
+  it('inspectPanel 返回会话/revision/viewEpoch/state；销毁后为 undefined', () => {
+    const handle = createPanel('inspect-a', { title: 'A' }, { onIntent: () => {} }, context);
+    handle.update(listState(handle.sessionId));
+    const inspection = inspectPanel('inspect-a');
+    expect(inspection).toBeDefined();
+    expect(inspection?.sessionId).toBe(handle.sessionId);
+    expect(inspection?.revision).toBe(1);
+    expect(inspection?.viewEpoch).toBe(0);
+    expect(inspection?.state?.list?.rows[0]?.id).toBe('a.ts');
+    handle.dispose();
+    expect(inspectPanel('inspect-a')).toBeUndefined();
+    expect(inspectPanel('never-created')).toBeUndefined();
+  });
+
+  it('inspectPanel 带瞬时提示历史：按发生顺序保留，超过上限丢最旧，返回的是副本', async () => {
+    const handle = createPanel('inspect-toast', { title: 'T' }, { onIntent: () => {} }, context);
+    const panel = panelsCreated[0];
+    // 第一条提示来自协议版本不兼容的 ready，之后 40 条来自被拒绝的未知意图。
+    await panel.receive({ type: 'ready', protocolVersion: 99 });
+    for (let index = 0; index < 40; index += 1) {
+      await panel.receive({
+        type: 'intent', protocolVersion: 1, sessionId: handle.sessionId, requestId: `r${index}`,
+        intent: { kind: 'exec', command: `x${index}` },
+      });
+    }
+    expect(toastMessages(panel.posted)).toHaveLength(41);
+    const inspection = inspectPanel('inspect-toast');
+    expect(inspection?.toasts).toHaveLength(32);
+    expect(inspection?.toasts.every((toast) => toast.message.includes('未知意图动作'))).toBe(true);
+    expect(inspection?.toasts.every((toast) => toast.level === 'error')).toBe(true);
+    // 返回的是历史副本：调用方改动不影响面板里保留的提示。
+    inspection?.toasts.push({ level: 'info', message: '外部追加' });
+    expect(inspectPanel('inspect-toast')?.toasts).toHaveLength(32);
+    handle.dispose();
+  });
+
+  it('panelIds 只列出未销毁的面板', () => {
+    const kept = createPanel('ids-kept', { title: 'K' }, { onIntent: () => {} }, context);
+    const dropped = createPanel('ids-dropped', { title: 'D' }, { onIntent: () => {} }, context);
+    expect(panelIds()).toEqual(expect.arrayContaining(['ids-kept', 'ids-dropped']));
+    dropped.dispose();
+    const ids = panelIds();
+    expect(ids).toContain('ids-kept');
+    expect(ids).not.toContain('ids-dropped');
+    kept.dispose();
+    expect(panelIds()).not.toContain('ids-kept');
+  });
+
+  it('injectViewMessage 走与真实视图相同的入站链：合法意图到控制器，非法消息被拒', async () => {
+    const intents: unknown[] = [];
+    const handle = createPanel('inject-a', { title: 'I' }, { onIntent: (intent) => { intents.push(intent); } }, context);
+    handle.update(listState(handle.sessionId));
+    const panel = panelsCreated[0];
+    panel.posted.length = 0;
+    await injectViewMessage('inject-a', {
+      type: 'intent', protocolVersion: 1, sessionId: handle.sessionId, requestId: 'r1',
+      intent: { kind: 'openDiff', itemId: 'a.ts' },
+    });
+    expect(intents).toEqual([{ kind: 'openDiff', itemId: 'a.ts' }]);
+    // 旧会话 ID：会话校验拒绝，不进控制器。
+    await injectViewMessage('inject-a', {
+      type: 'intent', protocolVersion: 1, sessionId: 'stale', requestId: 'r2',
+      intent: { kind: 'refresh' },
+    });
+    expect(intents).toHaveLength(1);
+    // 未知动作：协议层拒绝并弹 toast（与真实视图同链路可见）。
+    await injectViewMessage('inject-a', {
+      type: 'intent', protocolVersion: 1, sessionId: handle.sessionId, requestId: 'r3',
+      intent: { kind: 'no-such-action' } as never,
+    });
+    expect(intents).toHaveLength(1);
+    expect(toastMessages(panel.posted)[0]?.message).toContain('未知意图动作');
+    handle.dispose();
+  });
+
+  it('injectViewMessage 对不存在或已销毁的面板抛出明确错误', async () => {
+    await expect(injectViewMessage('no-such-panel', { type: 'ready', protocolVersion: 1 }))
+      .rejects.toThrow('no-such-panel');
+    const handle = createPanel('inject-gone', { title: 'G' }, { onIntent: () => {} }, context);
+    handle.dispose();
+    await expect(injectViewMessage('inject-gone', { type: 'ready', protocolVersion: 1 }))
+      .rejects.toThrow('inject-gone');
   });
 });
 

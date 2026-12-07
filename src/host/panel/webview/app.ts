@@ -232,6 +232,8 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
       case 'copyBrowserNodeUrl':
       case 'openRemoteNode':
       case 'openHistoryFromBrowser':
+      case 'openBrowserBranchForm':
+      case 'openBrowserDelete':
         // P5 节点动作只带稳定节点 ID；宿主映射目标与请求代次。
         sendIntent({ kind: intent, nodeId: holder.dataset.nodeId ?? '' });
         return;
@@ -285,6 +287,18 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
       case 'selectCompareCandidate':
         sendIntent({
           kind: intent as 'selectConflict' | 'selectCompareCandidate',
+          id: holder.dataset.rowId ?? holder.dataset.itemId ?? '',
+        });
+        return;
+      case 'selectProperty':
+        // 属性行选中：行 ID 即属性名（data-row-id），宿主映射编辑表单。
+        sendIntent({ kind: 'selectProperty', id: holder.dataset.rowId ?? holder.dataset.itemId ?? '' });
+        return;
+      case 'selectLockFile':
+      case 'queryLock':
+        // 锁面板行选中与重新查询：行 ID 即 SVN 回显路径，宿主映射目标。
+        sendIntent({
+          kind: intent as 'selectLockFile' | 'queryLock',
           id: holder.dataset.rowId ?? holder.dataset.itemId ?? '',
         });
         return;
@@ -620,8 +634,19 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
     }
   };
 
+  const placeToast = (toast: HTMLElement): void => {
+    const footer = root.querySelector<HTMLElement>('.footer');
+    if (footer?.parentElement) {
+      footer.before(toast);
+    } else {
+      root.prepend(toast);
+    }
+  };
+
   const applyRender = (html: string, formRevision: number, sessionChanged = false): void => {
     const snapshot = captureState();
+    // 仓库树刷新会整帧重绘。同一会话把仍在显示的提示移到新页脚，沿用原到期时间。
+    const toasts = sessionChanged ? [] : [...root.querySelectorAll<HTMLElement>('.toast')];
     if (sessionChanged) {
       // 目标切换：捕获只是为了新旧 DOM 对齐，旧目标的滚动记忆必须丢弃。
       scrollPositions.clear();
@@ -630,6 +655,7 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
       conflictRowStatuses.clear();
     }
     root.innerHTML = html;
+    toasts.forEach(placeToast);
     // 视图更新的输入不回退：宿主 formRevision 落后于本地未确认输入时，
     // 保留本地值并重新对齐光标。
     for (const field of pendingInputs.keys()) {
@@ -691,12 +717,7 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
     // 纯提示不拦截鼠标：pointer-events:none 让页脚主按钮等下层控件立即可点；
     // 元素放在页脚之前的文档流里，提示出现在页脚上方且不遮挡按钮命中区。
     host.style.pointerEvents = 'none';
-    const footer = root.querySelector<HTMLElement>('.footer');
-    if (footer?.parentElement) {
-      footer.parentElement.insertBefore(host, footer);
-    } else {
-      root.prepend(host);
-    }
+    placeToast(host);
     const timer = doc.defaultView?.setTimeout(() => {
       host.remove();
     }, 4000);

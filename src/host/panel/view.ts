@@ -517,6 +517,12 @@ function renderDetailSection(
     return `<div class="detail-section"><div class="inline-actions">${actions}</div></div>`;
   }
   const heading = section.heading ? `<h2>${escapeHtml(section.heading)}</h2>` : '';
+  if (section.kind === 'form') {
+    // 通用表单段：整体复用既有表单渲染（字段结构、错误与帮助文字），
+    // 控件占用态禁用仍按面板放行表求值；FormSpec.busy 只影响工具条。
+    const formHtml = renderForm({ ...state, form: section.form }, section.form.busy ?? false);
+    return `<div class="detail-section">${heading}${formHtml}</div>`;
+  }
   if (section.kind === 'kv') {
     const entries = section.entries
       .map((entry) =>
@@ -1295,7 +1301,10 @@ function renderForm(state: PanelState, locked: boolean): string {
     let control: string;
     let fieldHtml: string;
     if (field.type === 'textarea') {
-      const placeholder = field.help ? ` placeholder="${escapeHtml(field.help)}"` : '';
+      // 占位提示：显式 placeholder 优先；未声明时沿用 help 兼作占位的既有
+      // 行为（提交说明），此时 help 不再渲染为字段下方的帮助文字。
+      const placeholderText = field.placeholder ?? field.help ?? '';
+      const placeholder = placeholderText ? ` placeholder="${escapeHtml(placeholderText)}"` : '';
       control = `<textarea class="message-input" rows="4"${placeholder} ${common}${disabled} aria-label="${escapeHtml(field.label)}">${escapeHtml(field.value)}</textarea>`;
       fieldHtml = `<div class="message-row"><label class="message-label" for="field-${escapeHtml(field.id)}">${escapeHtml(field.label)}</label></div>${control}`;
     } else if (field.type === 'select') {
@@ -1324,7 +1333,12 @@ function renderForm(state: PanelState, locked: boolean): string {
         `<span title="${escapeHtml(field.label)}">${escapeHtml(directory.name)}</span></div>` +
         `<span class="muted directory-current">${escapeHtml(directory.current)}</span>${control}</div>`;
     }
-    const help = field.type !== 'textarea' && field.help ? `<p class="muted">${escapeHtml(field.help)}</p>` : '';
+    // 帮助文字：非 textarea 沿用既有渲染；textarea 声明显式 placeholder 后
+    // help 改为字段下方的持久说明（占位与说明分离，多行字段也能给帮助）。
+    const helpText = field.help;
+    const showHelp = helpText !== undefined
+      && (field.type !== 'textarea' || field.placeholder !== undefined);
+    const help = showHelp && helpText !== undefined ? `<p class="muted">${escapeHtml(helpText)}</p>` : '';
     const error = field.error ? `<p class="field-error">${escapeHtml(field.error)}</p>` : '';
     return fieldHtml + help + error;
   });
@@ -1374,14 +1388,24 @@ function renderTable(state: PanelState): string {
     const filterActive = table.emptyMode !== undefined
       ? table.emptyMode === 'filterEmpty'
       : filters.some((filter) => (filter.kind === 'select' ? filter.value !== 'all' : filter.value !== ''));
-    const empty = filterActive
+    const empty: { title: string; detail?: string; action?: ActionSpec } = filterActive
       ? (table.filterEmpty ?? { title: strings.panel.filterEmptyTitle })
       : table.empty;
+    // 空态内嵌动作（如属性列表空态的「新增属性」）：与列表空态同构转发。
+    const emptyAction = !filterActive && empty.action
+      ? renderActionButton(empty.action, {
+          intent: empty.action.id,
+          argName: 'data-empty',
+          argValue: '1',
+          extraId: '',
+          gated: actionGated(state, empty.action.id),
+        })
+      : '';
     const emptyNote = table.note ? `<p class="muted table-note">${escapeHtml(table.note)}</p>` : '';
     // append 模式下空态仍要保留“加载更多”：历史可能只是本页无匹配，
     // 后续原始批次尚未扫描（P6 noMatch 不允许丢失继续加载入口）。
     return `<section class="table-block" data-table-id="${escapeHtml(table.id)}">${filterBar}` +
-      `<div class="empty"><h3>${escapeHtml(empty.title)}</h3>${empty.detail ? `<p class="muted">${escapeHtml(empty.detail)}</p>` : ''}</div>${loadMore}${emptyNote}</section>`;
+      `<div class="empty"><h3>${escapeHtml(empty.title)}</h3>${empty.detail ? `<p class="muted">${escapeHtml(empty.detail)}</p>` : ''}${emptyAction}</div>${loadMore}${emptyNote}</section>`;
   }
   const selectionEnabled = table.selection !== undefined;
   const headCells = columns.map((column) => {

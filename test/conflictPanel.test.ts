@@ -134,6 +134,8 @@ vi.mock('../src/core/svnCli', async (importOriginal) => {
 
 import { run, runOrThrow, type RunResult } from '../src/core/svnCli';
 import { SvnError } from '../src/core/errors';
+import type { MergeConflictContext } from '../src/core/merging';
+import type { SwitchConflictContext } from '../src/core/switching';
 import {
   OperationRegistry,
   getOperationRegistry,
@@ -1343,6 +1345,65 @@ describe('P7 面板控制器（mock SVN）', () => {
     expect(statusCalls[statusCalls.length - 1]).toEqual(['status', '--xml', '--ignore-externals', '--', '.']);
   });
 
+  it('合并交接：作用域已有会话缓存时仍重新扫描，不再展示旧列表；普通入口与更新交接照旧恢复缓存', async () => {
+    writeWorkFile('old.txt');
+    writeWorkFile('new.txt');
+    conflicts = [textConflict('old.txt')];
+    setup();
+    await openAndScan();
+    const pathsOf = () => conflictsModelForTest()!.rows().map((row) => row.path).sort();
+    expect(pathsOf()).toEqual(['old.txt']);
+
+    // 合并刚产生了新的冲突：真实 SVN 的冲突集合已变，该作用域留着上次的快照。
+    conflicts = [textConflict('new.txt')];
+    const mergeTarget = {
+      source: 'merge' as const,
+      wcRoot,
+      scopeRelPath: '.',
+      forceScan: true,
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/branches/dev',
+        request: { kind: 'auto' as const },
+        sections: [],
+      },
+    };
+
+    // 上次扫过同一作用域（面板已关闭）：合并交接按真实 SVN 重扫，列表是新集合
+    // 而不是缓存里的旧列表。
+    fakePanel().dispose();
+    let statusBefore = statusCalls.length;
+    await openConflictPanel(mergeTarget);
+    await waitIdle();
+    expect(pathsOf()).toEqual(['new.txt']);
+    expect(statusCalls.length).toBe(statusBefore + 1);
+
+    // 对照：普通入口关闭重开只恢复缓存，不自动重扫（既有行为不变）。
+    conflicts = [textConflict('old.txt')];
+    fakePanel().dispose();
+    statusBefore = statusCalls.length;
+    await openConflictPanel({ source: 'local', wcRoot, scopeRelPath: '.' });
+    await delay(10);
+    expect(statusCalls.length).toBe(statusBefore);
+    expect(pathsOf()).toEqual(['new.txt']);
+
+    // 面板开着且缓存已过期：合并交接再次打开同样重扫，合并上下文照常展示。
+    statusBefore = statusCalls.length;
+    await openConflictPanel(mergeTarget);
+    await waitIdle();
+    expect(statusCalls.length).toBe(statusBefore + 1);
+    expect(pathsOf()).toEqual(['old.txt']);
+    expect(conflictsSessionSnapshot().mergeConflictContext).toEqual(mergeTarget.context);
+
+    // 对照：更新交接有缓存时恢复缓存（既有行为不变）。
+    conflicts = [textConflict('new.txt')];
+    fakePanel().dispose();
+    statusBefore = statusCalls.length;
+    await openConflictPanel({ source: 'update', wcRoot, scopeRelPath: '.' });
+    await delay(10);
+    expect(statusCalls.length).toBe(statusBefore);
+    expect(pathsOf()).toEqual(['old.txt']);
+  });
+
   it('更新任务上下文：顶部展示请求 revision、更新前 BASE 与回读节点 BASE；非法载荷不展示', async () => {
     writeWorkFile('sub/text.txt');
     conflicts = [textConflict('sub/text.txt')];
@@ -1405,6 +1466,148 @@ describe('P7 面板控制器（mock SVN）', () => {
     await waitIdle();
     expect(conflictsSessionSnapshot().updateTaskContext).toBeUndefined();
     expect(fakePanel().latestRenderHtml()).not.toContain('更新请求 r5');
+  });
+
+  it('合并与切换任务上下文：顶部徽标展示来源、方式与范围；非法载荷与切走后清除', async () => {
+    writeWorkFile('sub/text.txt');
+    conflicts = [textConflict('sub/text.txt')];
+    setup();
+
+    // 合并：反向范围与反向段各自标明方向；其他来源的上下文徽标不出现。
+    await openConflictPanel({
+      source: 'merge',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/branches/dev',
+        request: { kind: 'range', start: 5, end: 3 },
+        sections: [{ direction: 'reverse', from: 4, to: 4, target: '.' }],
+      },
+    });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().mergeConflictContext).toEqual({
+      sourceUrl: 'http://svn.example.com/repos/branches/dev',
+      request: { kind: 'range', start: 5, end: 3 },
+      sections: [{ direction: 'reverse', from: 4, to: 4, target: '.' }],
+    });
+    let html = fakePanel().latestRenderHtml();
+    expect(html).toContain('合并来源 http://svn.example.com/repos/branches/dev');
+    expect(html).toContain('反向范围 r5–r3');
+    expect(html).toContain('反向合并 r4');
+    expect(conflictsSessionSnapshot().updateTaskContext).toBeUndefined();
+    expect(html).not.toContain('更新请求 r');
+
+    // 自动合并与顺向段：方式按输入表达，顺向段只给范围文本。
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'merge',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/branches/dev',
+        request: { kind: 'auto' },
+        sections: [{ direction: 'forward', from: 4, to: 5, target: '.' }],
+      },
+    });
+    await waitIdle();
+    html = fakePanel().latestRenderHtml();
+    expect(html).toContain('自动合并');
+    expect(html).toContain('r4–r5');
+    expect(html).not.toContain('反向范围');
+    expect(html).not.toContain('反向合并');
+
+    // 单修订方式与单修订段（段头端点相等时只给 rN）。
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'merge',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/branches/dev',
+        request: { kind: 'revision', revision: 7 },
+        sections: [{ direction: 'forward', from: 7, to: 7, target: '.' }],
+      },
+    });
+    await waitIdle();
+    html = fakePanel().latestRenderHtml();
+    expect(html).toContain('单修订 r7');
+    expect(html).toContain('r7');
+
+    // 切换：固定 revision、原地址与目标地址；合并上下文不跨来源保留。
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'switch',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/trunk',
+        targetUrl: 'http://svn.example.com/repos/branches/dev',
+        revision: 12,
+      },
+    });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().switchConflictContext).toEqual({
+      sourceUrl: 'http://svn.example.com/repos/trunk',
+      targetUrl: 'http://svn.example.com/repos/branches/dev',
+      revision: 12,
+    });
+    expect(conflictsSessionSnapshot().mergeConflictContext).toBeUndefined();
+    html = fakePanel().latestRenderHtml();
+    expect(html).toContain('切换固定 r12');
+    expect(html).toContain('切换原地址 http://svn.example.com/repos/trunk');
+    expect(html).toContain('切换目标 http://svn.example.com/repos/branches/dev');
+    expect(html).not.toContain('合并来源');
+
+    // 非法载荷：整段拒绝，不展示徽标也不报错。
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'merge',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: '',
+        request: { kind: 'auto' },
+        sections: [],
+      } as unknown as MergeConflictContext,
+    });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().mergeConflictContext).toBeUndefined();
+    expect(fakePanel().latestRenderHtml()).not.toContain('合并来源');
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'switch',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: { sourceUrl: 'http://svn.example.com/repos/trunk' } as unknown as SwitchConflictContext,
+    });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().switchConflictContext).toBeUndefined();
+    expect(fakePanel().latestRenderHtml()).not.toContain('切换固定');
+
+    // 切到整副本普通入口：两种上下文一并清除。
+    fakePanel().dispose();
+    await openConflictPanel({
+      source: 'merge',
+      wcRoot,
+      scopeRelPath: 'sub',
+      context: {
+        sourceUrl: 'http://svn.example.com/repos/branches/dev',
+        request: { kind: 'auto' },
+        sections: [],
+      },
+    });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().mergeConflictContext).toEqual({
+      sourceUrl: 'http://svn.example.com/repos/branches/dev',
+      request: { kind: 'auto' },
+      sections: [],
+    });
+    await sendIntent({ kind: 'scanWholeWorkCopy' });
+    await waitIdle();
+    expect(conflictsSessionSnapshot().scope?.scopeRelPath).toBe('.');
+    expect(conflictsSessionSnapshot().mergeConflictContext).toBeUndefined();
+    expect(conflictsSessionSnapshot().switchConflictContext).toBeUndefined();
+    expect(fakePanel().latestRenderHtml()).not.toContain('合并来源 http://svn.example.com/repos/branches/dev');
   });
 
   it('属性值补查失败：详情「补齐认证」动作触发重新扫描（authenticateConflictSource）', async () => {

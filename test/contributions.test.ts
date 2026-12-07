@@ -19,7 +19,7 @@ interface Manifest {
   contributes: {
     commands: Array<{ command: string; title: string; category?: string }>;
     submenus?: Array<{ id: string; label: string }>;
-    menus?: Record<string, Array<{ command: string; group?: string }>>;
+    menus?: Record<string, Array<{ command: string; group?: string; when?: string }>>;
     configuration?: {
       properties: Record<string, { type?: string; enum?: unknown[]; default?: unknown; description?: string }>;
     };
@@ -87,8 +87,8 @@ describe('P6 历史入口贡献点（M4 阶段 3）', () => {
     expect(editor.some((item) => item.command === 'svnAnywhere.showHistory')).toBe(true);
   });
 
-  it('M5 登记深度编辑和未完成操作恢复，共 24 条命令', () => {
-    expect(pkg.contributes.commands).toHaveLength(24);
+  it('M5 登记深度编辑和未完成操作恢复，含后续新增命令共 30 条', () => {
+    expect(pkg.contributes.commands).toHaveLength(30);
     expect(pkg.contributes.commands.map((entry) => entry.command)).toEqual(expect.arrayContaining([
       'svnAnywhere.editDepth', 'svnAnywhere.recoverOperation',
     ]));
@@ -132,6 +132,94 @@ describe('编辑器集成入口贡献点（M4 阶段 4）', () => {
     expect(editor.some((item) => item.command === 'svnAnywhere.showHistory')).toBe(true);
     expect(editor.some((item) => item.command === 'svnAnywhere.toggleQuickDiff')).toBe(true);
     expect(editor.some((item) => item.command === 'svnAnywhere.toggleInlineBlame')).toBe(true);
+  });
+});
+
+describe('切换、导出与凭据命令贡献点', () => {
+  it('switchWorkingCopy 已登记命令、4_advanced 目录菜单、命令面板与激活事件', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.switchWorkingCopy');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.switchWorkingCopy);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.switchWorkingCopy');
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const menuItem = submenu.find((item) => item.command === 'svnAnywhere.switchWorkingCopy');
+    expect(menuItem, '切换应挂在 SVN 子菜单 4_advanced 组').toBeDefined();
+    expect(menuItem?.group).toBe('4_advanced@3');
+    expect(menuItem?.when).toBe('explorerResourceIsFolder');
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.switchWorkingCopy')).toBe(true);
+  });
+
+  it('mergePreview 已登记命令、4_advanced 目录菜单、命令面板与激活事件', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.mergePreview');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.mergePreview);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.mergePreview');
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const menuItem = submenu.find((item) => item.command === 'svnAnywhere.mergePreview');
+    expect(menuItem, '合并预览应挂在 SVN 子菜单 4_advanced 组').toBeDefined();
+    expect(menuItem?.group).toBe('4_advanced@4');
+    // 合并的目标是目录：菜单项只对目录显示。
+    expect(menuItem?.when).toBe('explorerResourceIsFolder');
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.mergePreview')).toBe(true);
+  });
+
+  it('exportDirectory 已登记命令、4_obtain 目录菜单、命令面板与激活事件', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.exportDirectory');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.exportDirectory);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.exportDirectory');
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const menuItem = submenu.find((item) => item.command === 'svnAnywhere.exportDirectory');
+    expect(menuItem, '导出目录应挂在 SVN 子菜单 4_obtain 组').toBeDefined();
+    expect(menuItem?.group).toBe('4_obtain@3');
+    expect(menuItem?.when).toBe('explorerResourceIsFolder');
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.exportDirectory')).toBe(true);
+  });
+
+  it('testCredentials 已登记命令、命令面板与激活事件，且无右键菜单项', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.testCredentials');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.testCredentials);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.testCredentials');
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.testCredentials')).toBe(true);
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    expect(submenu.some((item) => item.command === 'svnAnywhere.testCredentials')).toBe(false);
+  });
+});
+
+describe('属性编辑命令贡献点', () => {
+  it('editProperties 已登记命令、1_info 菜单（文件与目录）、命令面板与激活事件', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.editProperties');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.editProperties);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.editProperties');
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const menuItem = submenu.find((item) => item.command === 'svnAnywhere.editProperties');
+    expect(menuItem, '编辑属性应挂在 SVN 子菜单 1_info 组').toBeDefined();
+    expect(menuItem?.group).toBe('1_info@7');
+    // 文件与目录都有属性：菜单项不附加只对目录显示的条件。
+    expect(menuItem?.when).toBeUndefined();
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.editProperties')).toBe(true);
+  });
+
+  it('showLocks 已登记命令、1_info 菜单（文件与目录）、命令面板与激活事件', () => {
+    const command = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.showLocks');
+    expect(command).toBeDefined();
+    expect(command?.title).toBe(strings.command.showLocks);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.showLocks');
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const menuItem = submenu.find((item) => item.command === 'svnAnywhere.showLocks');
+    expect(menuItem, '锁定信息应挂在 SVN 子菜单 1_info 组').toBeDefined();
+    expect(menuItem?.group).toBe('1_info@8');
+    // 目录列直属文件、文件直接进入详情：菜单项不附加只对目录显示的条件。
+    expect(menuItem?.when).toBeUndefined();
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+    expect(palette.some((item) => item.command === 'svnAnywhere.showLocks')).toBe(true);
   });
 });
 

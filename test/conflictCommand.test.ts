@@ -87,6 +87,7 @@ vi.mock('vscode', () => ({
 
 import { disposeOutputChannel, getOutputChannel, resetOutputState } from '../src/host/output';
 import { strings } from '../src/host/i18n';
+import type { MergeConflictContext } from '../src/core/merging';
 import {
   commandScanConflicts,
   disposeScanConflictsCommandForTest,
@@ -252,6 +253,29 @@ describe('openConflictTarget 注入点', () => {
     const taskContext = { requestedRevision: 5, wcRoot };
     await openConflictTarget({ source: 'update', wcRoot, scopeRelPath: 'sub/dir', taskContext });
     expect(received).toEqual([{ source: 'update', wcRoot, scopeRelPath: 'sub/dir', taskContext }]);
+  });
+
+  it('合并与切换交接目标原样透传（含展示上下文）', async () => {
+    const received: ConflictOpenTarget[] = [];
+    setConflictPanelOpener((target) => {
+      received.push(target);
+    });
+    const mergeContext: MergeConflictContext = {
+      sourceUrl: 'http://svn.example.com/repos/branches/dev',
+      request: { kind: 'range', start: 5, end: 3 },
+      sections: [{ direction: 'reverse', from: 4, to: 4, target: '.' }],
+    };
+    await openConflictTarget({ source: 'merge', wcRoot, scopeRelPath: 'target', context: mergeContext });
+    const switchContext = {
+      sourceUrl: 'http://svn.example.com/repos/trunk',
+      targetUrl: 'http://svn.example.com/repos/branches/dev',
+      revision: 12,
+    };
+    await openConflictTarget({ source: 'switch', wcRoot, scopeRelPath: 'sub', context: switchContext });
+    expect(received).toEqual([
+      { source: 'merge', wcRoot, scopeRelPath: 'target', context: mergeContext },
+      { source: 'switch', wcRoot, scopeRelPath: 'sub', context: switchContext },
+    ]);
   });
 });
 

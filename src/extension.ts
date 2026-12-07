@@ -34,6 +34,7 @@ import {
   startVacuumTask,
 } from './host/panel/diskTask';
 import { openDiskPanel } from './host/panel/panels/disk';
+import { injectViewMessage, inspectPanel, panelIds } from './host/panel/host';
 import { disposeRemoteContent, initializeRemoteContent } from './host/readonlyContent';
 import { disposeDiffView } from './host/diffView';
 import { disableInlineBlame, isInlineBlameEnabled } from './host/inlineBlame';
@@ -238,3 +239,40 @@ export const __diskTaskApi = {
 
 /** 验证打包扩展在真实宿主中的跨窗口操作注册与子进程生命周期。 */
 export const __m5OperationApi = { getOperationRegistry, runOrThrow };
+
+/** 验证打包扩展在真实宿主中的面板入口：读取面板状态、以编程方式发送视图消息。 */
+export const __panelAcceptanceApi = { inspectPanel, panelIds, injectViewMessage };
+
+/**
+ * 真实宿主测试取用的入口集合，挂在 globalThis 上而不是只靠模块导出：
+ * 宿主测试脚本若用 require 再读一次打包产物，路径经过符号链接解析
+ * （如 /tmp 到 /private/tmp）时会得到另一个模块实例，它的模块级状态
+ * （面板注册表、操作登记表）不是正在运行的那一份。
+ *
+ * 只在环境变量 SVN_ANYWHERE_ACCEPTANCE 非空时挂载（宿主测试脚本
+ * scripts/extension-host-test.mjs 启动时注入，与 SVN_ANYWHERE_STATE_DIR
+ * 等测试开关同族）：入口暴露操作登记表与视图消息注入口，正常使用时
+ * 不出现在扩展进程的全局对象上。留在模块顶层、每次加载只执行一次——
+ * 验收脚本可能在 activate 之前读取。
+ */
+const acceptanceGlobal = globalThis as typeof globalThis & {
+  __svnAnywhereAcceptance?: {
+    getOperationRegistry: typeof getOperationRegistry;
+    runOrThrow: typeof runOrThrow;
+    inspectPanel: typeof inspectPanel;
+    panelIds: typeof panelIds;
+    injectViewMessage: typeof injectViewMessage;
+    /**
+     * 扩展实际使用的 window 对象。宿主只把同一个 API 对象交给同一扩展上下文
+     * 里加载的模块；入口文件位于扩展目录之外的测试脚本 require('vscode')
+     * 拿到的是另一份，替换它的窗口方法影响不到扩展。
+     */
+    window: typeof vscode.window;
+  };
+};
+if (process.env.SVN_ANYWHERE_ACCEPTANCE) {
+  acceptanceGlobal.__svnAnywhereAcceptance = {
+    getOperationRegistry, runOrThrow, inspectPanel, panelIds, injectViewMessage,
+    window: vscode.window,
+  };
+}

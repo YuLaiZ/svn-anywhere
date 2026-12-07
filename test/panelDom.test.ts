@@ -5,7 +5,7 @@
  * 直接测 src/host/panel/webview/app.ts（与打包进 media/panel.js 的同一实现）。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mountPanel, type WebviewApi } from '../src/host/panel/webview/app';
+import { mountPanel, type PanelApp, type WebviewApi } from '../src/host/panel/webview/app';
 import { render, renderTableRowSlice } from '../src/host/panel/view';
 import type { PanelState, RowSpec, TableSpec } from '../src/host/panel/state';
 
@@ -491,14 +491,91 @@ describe('输入同步与状态保持', () => {
       formRevision: 1, html: render(updated),
     });
     expect(document.querySelector('.panel-title')?.textContent).toBe('B 更新帧');
-    // 组合态清除后点击守卫恢复：快捷动作不再被 isComposing 拦截。
-    document.querySelector<HTMLButtonElement>('[data-intent="refresh"]')?.click();
-    expect(lastIntent(sent)?.intent).toEqual({ kind: 'refresh' });
-    app.dispose();
+      // 组合态清除后点击守卫恢复：快捷动作不再被 isComposing 拦截。
+      document.querySelector<HTMLButtonElement>('[data-intent="refresh"]')?.click();
+      expect(lastIntent(sent)?.intent).toEqual({ kind: 'refresh' });
+      app.dispose();
+    });
+
+    // P5 创建表单渲染在详情区的通用表单段：名称字段取 nameValue。
+    function branchFormState(nameValue: string): PanelState {
+      return stateOf({
+        list: undefined,
+        form: undefined,
+        layout: { layout: 'master-detail', masterLabel: '目录树', detailLabel: '节点详情' },
+        detail: {
+          title: 'trunk',
+          sections: [{
+            kind: 'form',
+            heading: '创建分支 / 标签',
+            form: {
+              id: 'browse-branch-form',
+              busy: false,
+              fields: [{ id: 'browse-branch-name', label: '新名称', value: nameValue, type: 'text' }],
+            },
+          }],
+        },
+      });
+    }
+
+    const branchNameInput = () => document.querySelector<HTMLInputElement>('[data-field-id="browse-branch-name"]')!;
+
+    /** 推一帧带非空名称的创建表单，再在名称框里输入（登记一条待确认的本地输入）。 */
+    function typeIntoBranchForm(): { app: PanelApp; inputRevision: number } {
+      document.body.innerHTML = '<div id="app"></div>';
+      const { api, sent } = makeApi();
+      const app = mountPanel(document, api);
+      app.handleHostMessage({
+        type: 'render', protocolVersion: 1, sessionId: 's1', revision: 1, formRevision: 0,
+        html: render(branchFormState('feat-typed')),
+      });
+      branchNameInput().value = '本地新输入';
+      branchNameInput().dispatchEvent(new Event('input', { bubbles: true }));
+      return { app, inputRevision: (lastIntent(sent)?.intent.inputRevision as number) ?? 0 };
+    }
+
+    /** 宿主再推同字段为空的帧（取消草稿后重开的空表单）。 */
+    function pushClearedBranchForm(app: PanelApp, formRevision: number): void {
+      app.handleHostMessage({
+        type: 'render', protocolVersion: 1, sessionId: 's1', revision: 2, formRevision,
+        html: render(branchFormState('')),
+      });
+    }
+
+    it('P5 创建表单：宿主 formRevision 停在 0 时，空值帧被本地旧输入回填（取消表单再重开的现象）', () => {
+      const { app } = typeIntoBranchForm();
+      pushClearedBranchForm(app, 0);
+      expect(branchNameInput().value).toBe('本地新输入');
+      app.dispose();
+    });
+
+    it('P5 创建表单：宿主 formRevision 取输入序号后，空值帧生效，输入框为空', () => {
+      const { app, inputRevision } = typeIntoBranchForm();
+      pushClearedBranchForm(app, inputRevision);
+      expect(branchNameInput().value).toBe('');
+      app.dispose();
+    });
   });
-});
 
 describe('瞬时提示与销毁', () => {
+  it('同一会话的仓库树重绘保留创建提示和原有到期时间', () => {
+    vi.useFakeTimers();
+    const { app } = setup();
+    try {
+      app.handleHostMessage({ type: 'toast', sessionId: 's1', level: 'info', message: '已创建：分支' });
+      vi.advanceTimersByTime(1000);
+      app.handleHostMessage({
+        type: 'render', sessionId: 's1', revision: 2, formRevision: 0, html: render(stateOf({ revision: 2 })),
+      });
+      expect(document.querySelector('.toast.info')?.textContent).toBe('已创建：分支');
+      vi.advanceTimersByTime(3000);
+      expect(document.querySelector('.toast')).toBeNull();
+    } finally {
+      app.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('toast 消息插入并自动移除', () => {
     vi.useFakeTimers();
     const { app } = setup();

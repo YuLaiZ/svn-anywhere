@@ -33,7 +33,8 @@ exports.run = async function () {
     const root = process.env.SVN_ANYWHERE_M5_WC;
     const fixture = process.env.SVN_ANYWHERE_M5_FIXTURE;
     const role = process.env.SVN_ANYWHERE_M5_ROLE;
-    const { getOperationRegistry, runOrThrow } = require(join(extension.extensionPath, 'out', 'extension.js')).__m5OperationApi;
+    // 从 globalThis 取运行中实例的入口（require 打包产物可能得到另一个模块实例）。
+    const { getOperationRegistry, runOrThrow } = globalThis.__svnAnywhereAcceptance;
     const registry = getOperationRegistry();
 
     if (role === 'owner') {

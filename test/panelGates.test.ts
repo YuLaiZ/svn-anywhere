@@ -10,6 +10,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   allowedActions,
+  createMergePanelGates,
   createP3Gates,
   createP4Gates,
   createP5Gates,
@@ -652,8 +653,8 @@ describe('跨面板写锁共享（P1/P2/P3/P4/P6/P7 同一注册表 + wcRoot loc
 });
 
 describe('M4 意图全量对账（放行表与协议白名单同源）', () => {
-  it('46 个 M4 意图每个都在某张 P5/P6/P7 表的放行或显式阻塞集中有归宿', () => {
-    expect(M4_INTENT_KINDS).toHaveLength(46);
+  it('全部 M4 意图每个都在某张 P5/P6/P7 表的放行或显式阻塞集中有归宿', () => {
+    expect(M4_INTENT_KINDS).toHaveLength(52);
     const p5 = createP5Gates();
     const p6 = createP6Gates();
     const p7 = createP7Gates();
@@ -675,5 +676,39 @@ describe('M4 意图全量对账（放行表与协议白名单同源）', () => {
     }
     const missing = M4_INTENT_KINDS.filter((kind) => !handled.has(kind));
     expect(missing).toEqual([]);
+  });
+});
+
+describe('合并预览面板放行表', () => {
+  /** 构造带可控谓词的合并放行表。 */
+  function makeMergeGates(reviewing: boolean) {
+    return createMergePanelGates({ isReviewing: () => reviewing });
+  }
+
+  it('busy（预览/复核/合并执行在途）放行输入同步、关闭横幅、关闭面板与取消复核（仅复核阶段）', () => {
+    const gates = makeMergeGates(true);
+    for (const action of ['syncInput', 'dismissBanner', 'closePanel']) {
+      expect(gatePermits(gates, true, false, { kind: action }), action).toBe(true);
+    }
+    // 取消复核仅在复核阶段放行；预览/合并执行在途不放行。
+    expect(gatePermits(gates, true, false, { kind: 'cancelMergeReview' })).toBe(true);
+    expect(gatePermits(makeMergeGates(false), true, false, { kind: 'cancelMergeReview' })).toBe(false);
+    // 写意图与重读不放行：重读会与在途命令交错。
+    for (const action of ['mergePreview', 'mergeConfirm', 'refresh']) {
+      expect(gatePermits(gates, true, false, { kind: action }), action).toBe(false);
+    }
+    // DOM 可交互集与宿主守卫同源：复核阶段的 busy 行求值包含取消复核。
+    expect(allowedActions(gates.busy)).toContain('cancelMergeReview');
+    expect(allowedActions(makeMergeGates(false).busy)).not.toContain('cancelMergeReview');
+  });
+
+  it('writeLocked（同副本写限制未决）额外放行重新读取，确认与预览仍拒绝', () => {
+    const gates = makeMergeGates(false);
+    for (const action of ['syncInput', 'dismissBanner', 'closePanel', 'refresh']) {
+      expect(gatePermits(gates, false, true, { kind: action }), action).toBe(true);
+    }
+    for (const action of ['mergePreview', 'mergeConfirm', 'openMergeConflicts']) {
+      expect(gatePermits(gates, false, true, { kind: action }), action).toBe(false);
+    }
   });
 });

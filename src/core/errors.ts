@@ -20,6 +20,7 @@ export const PERMISSION_ERROR_CODES = ['E175013'] as const;
  * E170013 为错误链首位（仓库不可达/认证/权限/网络共用），第二级细分见
  * classifyAuthFailure；E175012 为超时（实测 `http-timeout=2` →
  * `E170013 + E175012`），E120108 为连接中断（服务端突然关闭），
+ * E120171 为 SSL 通信错误（HTTPS 访问明文端口），
  * E180001/E000061 为连接拒绝/无法连接，E175002/E000104/E670003 为
  * 网络/代理类（沿用 core/checkout 的既有连接集合）。
  */
@@ -30,9 +31,17 @@ export const NETWORK_ERROR_CODES = [
   'E180001',
   'E000061',
   'E120108',
+  'E120171',
   'E000104',
   'E670003',
 ] as const;
+
+/**
+ * 服务器证书校验失败的错误码：E230001 为校验未通过（自签、签发者不受信等），
+ * E240019 等证书解析错误归入同一类。实测证书失败的错误链首位是 E170013，
+ * 与连接类失败共用，所以必须先于连接类判定。
+ */
+export const CERTIFICATE_ERROR_CODES = ['E230001', 'E240019'] as const;
 
 /** 认证类失败的细分：可弹窗补录（auth）或授权拒绝（permission）。 */
 export type AuthFailureKind = 'auth' | 'permission';

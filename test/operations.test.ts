@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   OperationRegistry,
   checkoutLockKey,
+  lockKeyKindOf,
   resetRunningOperationsForTest,
   restrictsWrite,
   runWithRunningKey,
@@ -24,6 +25,7 @@ import {
   type ResolveIntent,
   type ResolveIntentTarget,
 } from '../src/core/operations';
+import { repoLockKey } from '../src/core/workspaceLock';
 // 意图类型的单一权威定义在 core/operations；historyUpdate/resolve
 // 只重导出。下面两个导入用于断言两侧类型完全一致（漂移时本文件编译失败）。
 import type { HistoryUpdateIntent as ModuleHistoryUpdateIntent } from '../src/core/historyUpdate';
@@ -1237,6 +1239,200 @@ describe('M4 markPhase patch 白名单', () => {
       expect(store.data.has(operationId), `${kind} done 后 globalState 应移除`).toBe(false);
       expect(registry.hasActive('/wc/f')).toBe(false);
       expect(registry.hasRunning('/wc/f')).toBe(false);
+    }
+  });
+});
+
+describe('键种类与仓库键', () => {
+  it('旧记录没有 lockKeyKind 时按路径键读取，读取与首载分诊不给记录补写该字段', async () => {
+    const store = memoryStore();
+    store.data.set('legacy-unknown', seededRecord({ operationId: 'legacy-unknown', wcRoot: '/wc/old', phase: 'unknown' }));
+    store.data.set('legacy-running', seededRecord({ operationId: 'legacy-running', wcRoot: '/wc/old-2', phase: 'running', kind: 'daily' }));
+    expect(lockKeyKindOf(store.data.get('legacy-unknown')!)).toBe('path');
+    const registry = new OperationRegistry(store);
+    await registry.loadPending();
+    expect(registry.writeRestriction('/wc/old')?.operationId).toBe('legacy-unknown');
+    expect(registry.writeRestriction('/wc/old-2')?.phase).toBe('unknown');
+    expect(store.data.get('legacy-unknown')).not.toHaveProperty('lockKeyKind');
+    expect(store.data.get('legacy-unknown')?.wcRoot).toBe('/wc/old');
+    expect(store.data.get('legacy-running')).not.toHaveProperty('lockKeyKind');
+  });
+
+  it('仓库键记录与任何路径键互不冲突，只与同一仓库键冲突', async () => {
+    const registry = new OperationRegistry(memoryStore());
+    const key = repoLockKey('uuid-a');
+    const intent = {
+      repositoryRootUrl: 'http://127.0.0.1/svn', action: 'cp' as const,
+      sourceUrl: 'http://127.0.0.1/svn/trunk', sourceRevision: 3,
+      targetUrl: 'http://127.0.0.1/svn/branches/b', baseRevision: 7,
+    };
+    const begun = await registry.begin({
+      wcRoot: key, lockKey: key, lockKeyKind: 'repo', kind: 'repo-write',
+      targetRelPath: '.', nodeKind: 'dir', repoWriteIntent: intent,
+    });
+    expect(begun.ok).toBe(true);
+    if (!begun.ok) return;
+    const operationId = begun.operationId;
+    expect(begun.record.lockKeyKind).toBe('repo');
+    expect(begun.record.wcRoot).toBe(key);
+    await registry.markPhase(operationId, 'unknown');
+    // 按副本路径查询：任何副本都不受限、不忙碌、不列出该记录。
+    expect(registry.writeRestriction('/wc/a')).toBeUndefined();
+    expect(registry.writeRestriction('/wc/a/nested')).toBeUndefined();
+    expect(registry.hasActive('/wc/a')).toBe(false);
+    expect(registry.hasRunning('/wc/a')).toBe(false);
+    expect(registry.pendingForWcRoot('/wc/a')).toEqual([]);
+    expect(registry.pendingForWcRoot(key).map((item) => item.operationId)).toEqual([operationId]);
+    // 同一仓库的两份副本各自写入，不受远端写入影响。
+    await expect(registry.begin({ wcRoot: '/wc/a', targetRelPath: '.', nodeKind: 'dir', kind: 'property' }))
+      .resolves.toMatchObject({ ok: true });
+    await expect(registry.begin({ wcRoot: '/wc/b', targetRelPath: '.', nodeKind: 'dir', kind: 'switch' }))
+      .resolves.toMatchObject({ ok: true });
+    // 同一仓库键的第二条远端写入被拒绝；另一个仓库不受影响。
+    const retry = await registry.begin({
+      wcRoot: key, lockKey: key, lockKeyKind: 'repo', kind: 'repo-write', targetRelPath: '.', nodeKind: 'dir',
+    });
+    expect(retry).toMatchObject({ ok: false, reason: 'busy' });
+    const otherKey = repoLockKey('uuid-b');
+    await expect(registry.begin({
+      wcRoot: otherKey, lockKey: otherKey, lockKeyKind: 'repo', kind: 'repo-write', targetRelPath: '.', nodeKind: 'dir',
+    })).resolves.toMatchObject({ ok: true });
+    // 恢复租约按记录自己的键取得与结算。
+    await expect(registry.withRecoveryLease(operationId, async () => 'reviewed')).resolves.toBe('reviewed');
+    await registry.finalizeOperation(operationId, 'done');
+    expect(registry.pendingForWcRoot(key)).toEqual([]);
+    const again = await registry.begin({
+      wcRoot: key, lockKey: key, lockKeyKind: 'repo', kind: 'repo-write', targetRelPath: '.', nodeKind: 'dir',
+    });
+    expect(again.ok).toBe(true);
+  });
+
+  it('未显式给出键种类时按仓库键前缀识别，普通路径仍是路径键', async () => {
+    const registry = new OperationRegistry(memoryStore());
+    const byPrefix = await registry.begin({
+      wcRoot: repoLockKey('uuid-a'), lockKey: repoLockKey('uuid-a'), kind: 'repo-write', targetRelPath: '.', nodeKind: 'dir',
+    });
+    expect(byPrefix.ok && byPrefix.record.lockKeyKind).toBe('repo');
+    const plain = await registry.begin({ wcRoot: '/wc/plain', targetRelPath: '.', nodeKind: 'dir', kind: 'export' });
+    expect(plain.ok && plain.record.lockKeyKind).toBeUndefined();
+    expect(plain.ok && lockKeyKindOf(plain.record)).toBe('path');
+  });
+});
+
+describe('六个新类别的 kind×phase 矩阵：property / lock / merge / switch / repo-write / export', () => {
+  const kinds = ['property', 'lock', 'merge', 'switch', 'repo-write', 'export'] as const;
+  const recordOf = (kind: OperationKind, phase: OperationPhase): OperationRecord =>
+    seededRecord({ operationId: `${kind}-${phase}`, wcRoot: '/wc/m6', kind, phase });
+
+  it('restrictsWrite：running 与 unknown 限制写；prepared 由 busy 口径拦截，不在限制集合', () => {
+    for (const kind of kinds) {
+      for (const phase of ['running', 'unknown'] as const) {
+        expect(restrictsWrite(recordOf(kind, phase)), `${kind} ${phase} 应限制写`).toBe(true);
+      }
+      for (const phase of ['prepared', 'saving', 'committing', 'residue-pending', 'committed-pending-coordination'] as const) {
+        expect(restrictsWrite(recordOf(kind, phase)), `${kind} ${phase} 不应限制写`).toBe(false);
+      }
+      expect(restrictsWrite(recordOf(kind, 'done'))).toBe(false);
+      expect(restrictsWrite(recordOf(kind, 'failed-unconfirmed'))).toBe(false);
+    }
+  });
+
+  it('begin → running → unknown：hasRunning 随相位收放，unknown 拦截同键新 begin', async () => {
+    for (const kind of kinds) {
+      const registry = new OperationRegistry();
+      const begun = await registry.begin({
+        wcRoot: '/wc/m6', targetRelPath: '.', nodeKind: 'dir', kind, lockKey: '/wc/m6',
+      });
+      const operationId = operationIdOf(begun);
+      expect(registry.hasRunning('/wc/m6'), kind).toBe(true);
+      await registry.markPhase(operationId, 'running');
+      expect(registry.hasRunning('/wc/m6'), kind).toBe(true);
+      expect(registry.hasActive('/wc/m6'), kind).toBe(true);
+      await registry.markPhase(operationId, 'unknown');
+      expect(registry.hasRunning('/wc/m6'), kind).toBe(false);
+      expect(registry.writeRestriction('/wc/m6')?.phase, kind).toBe('unknown');
+      const retry = await registry.begin({
+        wcRoot: '/wc/m6', targetRelPath: '.', nodeKind: 'dir', kind, lockKey: '/wc/m6',
+      });
+      expect(retry, kind).toMatchObject({ ok: false, reason: 'busy' });
+    }
+  });
+
+  it('首载把残留的 prepared / running 折算为 unknown，终态残留随首载清理', async () => {
+    for (const kind of kinds) {
+      for (const from of ['prepared', 'running'] as const) {
+        const store = memoryStore();
+        const first = new OperationRegistry(store);
+        const begun = await first.begin({
+          wcRoot: '/wc/m6', targetRelPath: '.', nodeKind: 'dir', kind, lockKey: '/wc/m6',
+        });
+        const operationId = operationIdOf(begun);
+        if (from === 'running') await first.markPhase(operationId, 'running');
+        resetRunningOperationsForTest();
+        const second = new OperationRegistry(store);
+        await second.loadPending();
+        const record = second.pendingForWcRoot('/wc/m6').find((item) => item.operationId === operationId);
+        expect(record?.phase, `${kind} ${from} 应折算 unknown`).toBe('unknown');
+        expect(store.data.has(operationId)).toBe(true);
+      }
+      for (const terminal of ['done', 'failed-unconfirmed'] as const) {
+        const store = memoryStore();
+        store.data.set(`${kind}-${terminal}`, seededRecord({ operationId: `${kind}-${terminal}`, wcRoot: '/wc/m6', kind, phase: terminal }));
+        await new OperationRegistry(store).loadPending();
+        expect(store.data.has(`${kind}-${terminal}`), `${kind} ${terminal} 残留应清理`).toBe(false);
+      }
+    }
+  });
+
+  it('固定意图随 begin 落盘并在重启后保留，markPhase 不能改写意图', async () => {
+    const intents = {
+      property: { propertyIntent: { targetRelPath: 'src/a.txt', name: 'p', action: 'set' as const, valueBytes: 3, valueDigest: 'd' } },
+      lock: { lockIntent: { targetRelPath: 'src/a.txt', fileUrl: 'http://127.0.0.1/svn/trunk/src/a.txt', action: 'lock' as const, force: false } },
+      merge: { mergeIntent: { targetRelPath: '.', sourceUrl: 'http://127.0.0.1/svn/branches/b', sourcePegRevision: 5, rangeArgs: ['-c', '4'], direction: 'forward' as const } },
+      switch: { switchIntent: { targetRelPath: '.', sourceUrl: 'http://127.0.0.1/svn/trunk', targetUrl: 'http://127.0.0.1/svn/branches/b', pinnedRevision: 5 } },
+      'repo-write': { repoWriteIntent: { repositoryRootUrl: 'http://127.0.0.1/svn', action: 'rm' as const, targetUrl: 'http://127.0.0.1/svn/branches/b', baseRevision: 7 } },
+      export: { exportIntent: { sourcePath: '/wc/m6/src', destinationPath: '/exports/dst', overwrite: false } },
+    };
+    for (const kind of kinds) {
+      const store = memoryStore();
+      const first = new OperationRegistry(store);
+      const begun = await first.begin({
+        wcRoot: '/wc/m6', targetRelPath: '.', nodeKind: 'dir', kind, lockKey: '/wc/m6', ...intents[kind],
+      });
+      const operationId = operationIdOf(begun);
+      await first.markPhase(operationId, 'running');
+      resetRunningOperationsForTest();
+      const second = new OperationRegistry(store);
+      await second.loadPending();
+      const record = second.pendingForWcRoot('/wc/m6').find((item) => item.operationId === operationId);
+      expect(record?.phase, kind).toBe('unknown');
+      for (const [field, value] of Object.entries(intents[kind])) {
+        expect(record, `${kind}.${field}`).toMatchObject({ [field]: value });
+      }
+      // 白名单与 daily 一致：意图字段没有补写通道。
+      const patch = { ...intents[kind], knownRevisions: [9], baseRevision: 9 } as unknown as MarkPhasePatch;
+      await second.markPhase(operationId, 'unknown', patch);
+      for (const [field, value] of Object.entries(intents[kind])) {
+        expect(store.data.get(operationId), `${kind}.${field} 不应被 patch 改写`).toMatchObject({ [field]: value });
+      }
+      expect(store.data.get(operationId)?.baseRevision, `${kind} 基础白名单字段可写`).toBe(9);
+    }
+  });
+
+  it('出口经 finalizeOperation 后记录移除，同键可重新发起', async () => {
+    for (const kind of kinds) {
+      const store = memoryStore();
+      const registry = new OperationRegistry(store);
+      const begun = await registry.begin({
+        wcRoot: '/wc/m6', targetRelPath: '.', nodeKind: 'dir', kind, lockKey: '/wc/m6',
+      });
+      const operationId = operationIdOf(begun);
+      await registry.markPhase(operationId, 'running');
+      await registry.finalizeOperation(operationId, 'done');
+      expect(registry.pendingForWcRoot('/wc/m6'), kind).toHaveLength(0);
+      expect(store.data.has(operationId), kind).toBe(false);
+      expect(registry.hasActive('/wc/m6'), kind).toBe(false);
+      expect(registry.hasRunning('/wc/m6'), kind).toBe(false);
     }
   });
 });

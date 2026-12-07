@@ -396,12 +396,15 @@ async function main() {
     '--disable-gpu',
   ];
   const startedAt = Date.now();
+  // 验收驱动钩子（globalThis.__svnAnywhereAcceptance）只在 SVN_ANYWHERE_ACCEPTANCE
+  // 非空时挂载：本脚本启动的都是测试宿主，固定注入。
   const child = spawnSync(vscodeBin, cliArgs, {
     encoding: 'utf8',
     timeout: options.timeoutMs,
     maxBuffer: 32 * 1024 * 1024,
     env: { ...process.env, M4_EXT_HOST_OUT: outDir, M4_EXT_HOST_RUN_ID: runId,
-      SVN_ANYWHERE_STATE_DIR: process.env.SVN_ANYWHERE_STATE_DIR || join(outDir, 'operation-state') },
+      SVN_ANYWHERE_STATE_DIR: process.env.SVN_ANYWHERE_STATE_DIR || join(outDir, 'operation-state'),
+      SVN_ANYWHERE_ACCEPTANCE: '1' },
   });
   // CLI 已返回不代表测试结束（macOS 上通常是异步执行），轮询到总超时预算耗尽。
   const wait = await waitForResult(resultPath, startedAt + options.timeoutMs, runId);

@@ -499,6 +499,7 @@ describe('host 单飞凭据协调器（auth.ts）', () => {
   interface PendingInput {
     options: { prompt?: string; value?: string; password?: boolean };
     resolve: (value: string | undefined) => void;
+    token?: AbortSignal;
   }
   const pending: PendingInput[] = [];
 
@@ -509,10 +510,17 @@ describe('host 单飞凭据协调器（auth.ts）', () => {
 
   async function loadAuth(): Promise<typeof import('../src/host/auth')> {
     vi.doMock('vscode', () => ({
+      CancellationTokenSource: class {
+        private controller = new AbortController();
+        get token() { return this.controller.signal; }
+        cancel() { this.controller.abort(); }
+        dispose() {}
+      },
       window: {
-        showInputBox: (options: { prompt?: string; value?: string; password?: boolean }) => {
+        showInputBox: (options: PendingInput['options'], token?: AbortSignal) => {
           return new Promise<string | undefined>((resolve) => {
-            pending.push({ options, resolve });
+            pending.push({ options, resolve, token });
+            token?.addEventListener('abort', () => resolve(undefined), { once: true });
           });
         },
       },
@@ -569,6 +577,41 @@ describe('host 单飞凭据协调器（auth.ts）', () => {
     await settle(1, 'u2');
     await settle(2, 'p2');
     await expect(p3).resolves.toEqual({ username: 'u2', password: 'p2' });
+  });
+
+  it('两个同源等待者相继取消时关闭密码框，随后可以重新补录', async () => {
+    const { requestCredentials } = await loadAuth();
+    const scope = { scheme: 'svn' as const, host: 'repo.local', port: 3690 };
+    const first = new AbortController();
+    const second = new AbortController();
+    const p1 = requestCredentials(scope, first.signal);
+    const p2 = requestCredentials(scope, second.signal);
+    await settle(0, 'u');
+    expect(pending[1]?.options.password).toBe(true);
+
+    first.abort();
+    expect(pending[1]?.token?.aborted).toBe(false);
+    second.abort();
+    expect(pending[1]?.token?.aborted).toBe(true);
+    await expect(Promise.all([p1, p2])).resolves.toEqual([undefined, undefined]);
+    const next = requestCredentials(scope);
+    expect(pending).toHaveLength(3);
+    expect(pending[2]?.options.password).toBeUndefined();
+    await settle(2, undefined);
+    await expect(next).resolves.toBeUndefined();
+  });
+
+  it('合并关闭时不会取消其他同源操作仍在等待的凭据框', async () => {
+    const { requestCredentials } = await loadAuth();
+    const scope = { scheme: 'svn' as const, host: 'repo.local', port: 3690 };
+    const close = new AbortController();
+    const merge = requestCredentials(scope, close.signal);
+    const other = requestCredentials(scope);
+    close.abort();
+    await expect(merge).resolves.toBeUndefined();
+    await settle(0, 'u');
+    await settle(1, 'p');
+    await expect(other).resolves.toEqual({ username: 'u', password: 'p' });
   });
 
   it('成功结算后新的认证失败重新弹窗（共享只发生在在途期间）', async () => {

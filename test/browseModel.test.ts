@@ -244,6 +244,21 @@ describe('打开与根身份', () => {
     expect(model.snapshotRevisionValue).toBe(50);
     expect(model.takeLoadRequests()).toEqual([ROOT_URL]);
   });
+
+  it('根刷新清空节点表后仍能读到浏览根的仓库相对路径；重新打开入口时清空', () => {
+    const model = openDir();
+    loadRootAsXml(model, listingOf([{ name: 'dir', kind: 'dir' }, { name: 'a.txt' }]));
+    expect(model.rootRelativePathValue).toBe('trunk');
+    model.reloadNode(ROOT_URL);
+    expect(model.nodeCount()).toBe(0);
+    // 写入成功后的树定位要把仓库相对路径换算成相对浏览根的路径：树被清空
+    // 时不能退回仓库根口径，否则浏览根是子目录时会定位到错误的节点。
+    expect(model.rootRelativePathValue).toBe('trunk');
+    model.applyRootRefresh(rootRef({ snapshotRevision: 50, lastChangedRevision: 50 }));
+    expect(model.rootRelativePathValue).toBe('trunk');
+    model.beginOpen(ROOT_URL);
+    expect(model.rootRelativePathValue).toBeUndefined();
+  });
 });
 
 /* ------------------------------ 常规目录（≤阈值） ------------------------------ */

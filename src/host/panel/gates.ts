@@ -234,9 +234,11 @@ export function resolvePanelOccupancy(panelKind: PanelKind, lockKey: string | nu
 /* ---------------- P5 仓库浏览器放行表 ---------------- */
 
 /**
- * P5 只读意图全集（冻结动作对账表）：展开/选中/刷新/重试/加载更多、
- * 复制 URL、只读打开远端内容、转交 P6 历史。P5 在 M4 不发写命令，
- * 全部意图都是读请求。
+ * P5 意图全集（冻结动作对账表）：展开/选中/刷新/重试/加载更多、
+ * 复制 URL、只读打开远端内容、转交 P6 历史。仓库写入口（打开创建
+ * 表单、提交表单、确认创建、请求删除、确认删除、取消草稿）单独一组：
+ * busy 行不放行（写入在途时重复发起与输入同步一并被宿主拒绝），
+ * writeLocked 行放行。
  */
 const P5_READONLY_INTENTS: readonly GateRule[] = [
   { action: 'toggleBrowserNode' },
@@ -251,14 +253,28 @@ const P5_READONLY_INTENTS: readonly GateRule[] = [
   { action: 'closePanel' },
 ];
 
+/** 仓库浏览的写入口（writeLocked 行放行；busy 行不放行）。 */
+const P5_WRITE_INTENTS: readonly GateRule[] = [
+  { action: 'openBrowserBranchForm' },
+  { action: 'submitBrowserBranch' },
+  { action: 'confirmBrowserCreate' },
+  { action: 'openBrowserDelete' },
+  { action: 'confirmBrowserDelete' },
+  { action: 'cancelBrowserWrite' },
+];
+
 /**
  * P5 放行表：读请求一般不受 busy/writeLocked 阻止。
- * busy 只可能来自元数据补全任务或等待态，writeLocked 来自与其他面板
- * 共享的写操作锁——两者都不改变「浏览只读」的事实，因此两行放行全部
- * P5 意图；P5 没有写入口需要拒绝。
+ * busy（元数据补全/仓库写入在途）只放行只读意图、日志与关闭——表单输入
+ * 同步不放行，写入在途时表单字段在视图侧一并禁用；
+ * writeLocked（与其他面板共享的写操作记录未决）额外放行仓库写入口——
+ * 发起时由登记入口给出占用提示，取消草稿不发 SVN 命令。
  */
 export function createP5Gates(): PanelGates {
-  return { busy: P5_READONLY_INTENTS, writeLocked: P5_READONLY_INTENTS };
+  return {
+    busy: P5_READONLY_INTENTS,
+    writeLocked: [...P5_READONLY_INTENTS, ...P5_WRITE_INTENTS],
+  };
 }
 
 /* ---------------- P6 历史面板放行表 ---------------- */
@@ -401,4 +417,74 @@ export function createP7Gates(): PanelGates {
 /** P7 busy 态下必须等待的动作名（写/批量/重复扫描；供模型与测试对账）。 */
 export function p7BlockedWhileBusyActions(): string[] {
   return [...P7_WRITE_INTENTS, ...P7_SCAN_INTENTS].map((rule) => rule.action);
+}
+
+/* ---------------- 属性编辑面板放行表 ---------------- */
+
+/**
+ * 属性面板的占用态放行集合：busy（自身读取/写入在途）只放行不发出 SVN
+ * 命令的只读意图（表单输入、选中查看、横幅关闭）；refresh 不放行——
+ * 重读会与写入交错。writeLocked（同资源被其他操作的记录限制写）额外
+ * 放行重读：面板保持只读仍可核对磁盘现状。
+ */
+export function createPropertiesPanelGates(): PanelGates {
+  const readonlyRules: readonly GateRule[] = [
+    { action: 'syncInput' },
+    { action: 'selectProperty' },
+    { action: 'dismissBanner' },
+    { action: 'closePanel' },
+  ];
+  return {
+    busy: readonlyRules,
+    writeLocked: [...readonlyRules, { action: 'refresh' }],
+  };
+}
+
+/* ---------------- 文件锁面板放行表 ---------------- */
+
+/**
+ * 文件锁面板的占用态放行集合：busy（自身读取/查询/锁写入在途）只放行不发
+ * 出 SVN 命令的只读意图（备注输入、选中行、横幅关闭）与关闭面板；refresh
+ * 不放行——重读会与在途命令交错。writeLocked（同资源被其他操作的记录限制
+ * 写）额外放行重新读取：锁操作保持禁用仍可核对磁盘与远端现状。
+ */
+export function createLocksPanelGates(): PanelGates {
+  const readonlyRules: readonly GateRule[] = [
+    { action: 'syncInput' },
+    { action: 'selectLockFile' },
+    { action: 'dismissBanner' },
+    { action: 'closePanel' },
+  ];
+  return {
+    busy: readonlyRules,
+    writeLocked: [...readonlyRules, { action: 'refresh' }],
+  };
+}
+
+/* ---------------- 合并预览面板放行表 ---------------- */
+
+/** 合并面板的条件放行谓词：由面板侧注入实现（宿主守卫与 DOM 禁用共用）。 */
+export interface MergeGatePredicates {
+  /** 是否处于确认后的复核阶段（重跑预览比较在途）：仅该阶段放行取消复核。 */
+  isReviewing(): boolean;
+}
+
+/**
+ * 合并预览面板的占用态放行集合：busy（预览/复核/合并执行在途）只放行不发
+ * 出 SVN 命令的意图——输入同步、关闭横幅、关闭面板与取消复核（仅复核阶段，
+ * 取消经 RunOptions.signal 终止子进程）。refresh 不放行——重读会与在途命令
+ * 交错。writeLocked（同副本被其他操作的记录限制写）额外放行重新读取：
+ * 面板保持只读仍可核对目标现状。
+ */
+export function createMergePanelGates(predicates: MergeGatePredicates): PanelGates {
+  const readonlyRules: readonly GateRule[] = [
+    { action: 'syncInput' },
+    { action: 'dismissBanner' },
+    { action: 'closePanel' },
+    { action: 'cancelMergeReview', when: () => predicates.isReviewing() },
+  ];
+  return {
+    busy: readonlyRules,
+    writeLocked: [...readonlyRules, { action: 'refresh' }],
+  };
 }

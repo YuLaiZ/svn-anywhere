@@ -172,6 +172,13 @@ const M4_LEGAL_INTENTS: Array<Record<string, unknown>> = [
   { kind: 'copyBrowserNodeUrl', nodeId: 'node-1' },
   { kind: 'openRemoteNode', nodeId: 'node-1' },
   { kind: 'openHistoryFromBrowser', nodeId: 'node-1' },
+  // 仓库浏览写入：打开创建表单/请求删除带 nodeId；其余为无参动作。
+  { kind: 'openBrowserBranchForm', nodeId: 'node-1' },
+  { kind: 'submitBrowserBranch' },
+  { kind: 'confirmBrowserCreate' },
+  { kind: 'openBrowserDelete', nodeId: 'node-1' },
+  { kind: 'confirmBrowserDelete' },
+  { kind: 'cancelBrowserWrite' },
   // P6 历史与比较。
   { kind: 'selectHistoryRevision', id: 'r1281' },
   { kind: 'toggleHistoryRevision', id: 'r1281' },
@@ -326,6 +333,25 @@ describe('parseViewMessage：M4 参数校验', () => {
     }
   });
 
+  it('仓库浏览写入意图：nodeId 动作只带稳定节点 ID，无参动作不带载荷', () => {
+    for (const kind of ['openBrowserBranchForm', 'openBrowserDelete']) {
+      const parsed = parseIntentOf({ kind, nodeId: 'node-1' });
+      expect(parsed.ok, kind).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind, nodeId: 'node-1' });
+      }
+      expect(parseIntentOf({ kind }).ok, `${kind} 缺 nodeId`).toBe(false);
+      expect(parseIntentOf({ kind, nodeId: 42 }).ok, `${kind} nodeId 非字符串`).toBe(false);
+    }
+    for (const kind of ['submitBrowserBranch', 'confirmBrowserCreate', 'confirmBrowserDelete', 'cancelBrowserWrite']) {
+      const parsed = parseIntentOf({ kind });
+      expect(parsed.ok, kind).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind });
+      }
+    }
+  });
+
   it('choosePropertyValue 只允许 local/base/incoming 且属性名必须是字符串', () => {
     for (const choice of ['local', 'base', 'incoming']) {
       expect(parseIntentOf({ kind: 'choosePropertyValue', property: 'svn:ignore', choice }).ok, choice).toBe(true);
@@ -363,6 +389,68 @@ describe('parseViewMessage：M4 参数校验', () => {
   it('M4 无参动作忽略多余载荷字段（只回传 kind）', () => {
     for (const kind of ['scanWholeWorkCopy', 'loadMoreHistory', 'startConflictBatch', 'updateToHistoryRevision', 'rescanHistoryUpdate']) {
       const parsed = parseIntentOf({ kind, path: '/tmp/evil', id: 'x' });
+      expect(parsed.ok, kind).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind });
+      }
+    }
+  });
+
+  it('属性编辑：选中行 id 只接受字符串，载荷不含路径类字段', () => {
+    const ok = parseIntentOf({ kind: 'selectProperty', id: 'svn:ignore' });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect((ok.message as IntentMessage).intent).toEqual({ kind: 'selectProperty', id: 'svn:ignore' });
+    }
+    expect(parseIntentOf({ kind: 'selectProperty', id: 42 }).ok).toBe(false);
+    expect(parseIntentOf({ kind: 'selectProperty' }).ok).toBe(false);
+    const withExtra = parseIntentOf({ kind: 'selectProperty', id: 'p', targetPath: '/tmp/evil' });
+    expect(withExtra.ok).toBe(true);
+    if (withExtra.ok) {
+      expect(Object.keys((withExtra.message as IntentMessage).intent).sort()).toEqual(['id', 'kind']);
+    }
+  });
+
+  it('属性编辑：新增/取消/保存/删除无参放行并忽略多余载荷', () => {
+    for (const kind of ['newProperty', 'cancelEdit', 'saveProperty', 'deleteProperty']) {
+      const parsed = parseIntentOf({ kind, path: '/tmp/evil', name: 'svn:ignore' });
+      expect(parsed.ok, kind).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind });
+      }
+    }
+  });
+
+  it('文件锁：选中行与重新查询 id 只接受字符串，载荷不含路径类字段', () => {
+    for (const kind of ['selectLockFile', 'queryLock']) {
+      const ok = parseIntentOf({ kind, id: 'a.txt' });
+      expect(ok.ok, kind).toBe(true);
+      if (ok.ok) {
+        expect((ok.message as IntentMessage).intent).toEqual({ kind, id: 'a.txt' });
+      }
+      expect(parseIntentOf({ kind, id: 42 }).ok, kind).toBe(false);
+      expect(parseIntentOf({ kind }).ok, kind).toBe(false);
+      const withExtra = parseIntentOf({ kind, id: 'a.txt', targetPath: '/tmp/evil' });
+      expect(withExtra.ok, kind).toBe(true);
+      if (withExtra.ok) {
+        expect(Object.keys((withExtra.message as IntentMessage).intent).sort()).toEqual(['id', 'kind']);
+      }
+    }
+  });
+
+  it('文件锁：四个锁动作无参放行并忽略多余载荷（目标由宿主从选中行映射）', () => {
+    for (const kind of ['lockFile', 'unlockFile', 'stealLock', 'forceUnlock']) {
+      const parsed = parseIntentOf({ kind, path: '/tmp/evil', id: 'a.txt' });
+      expect(parsed.ok, kind).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind });
+      }
+    }
+  });
+
+  it('合并预览：预览/确认/取消复核/处理冲突无参放行并忽略多余载荷（目标由宿主从会话映射）', () => {
+    for (const kind of ['mergePreview', 'mergeConfirm', 'cancelMergeReview', 'openMergeConflicts']) {
+      const parsed = parseIntentOf({ kind, path: '/tmp/evil', sourceUrl: 'file:///evil' });
       expect(parsed.ok, kind).toBe(true);
       if (parsed.ok) {
         expect((parsed.message as IntentMessage).intent).toEqual({ kind });

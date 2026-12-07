@@ -19,29 +19,39 @@ import { strings } from './i18n';
 let lastUsername = '';
 
 /** 弹窗补录用户名与密码；任一步取消返回 undefined（调用方放弃重试）。 */
-export async function promptForCredentials(): Promise<AuthCredentials | undefined> {
+export function promptForCredentials(): Promise<AuthCredentials | undefined> {
+  return showCredentialInputs();
+}
+
+async function showCredentialInputs(token?: vscode.CancellationToken): Promise<AuthCredentials | undefined> {
   const username = await vscode.window.showInputBox({
     prompt: strings.auth.usernamePrompt,
     value: lastUsername,
     ignoreFocusOut: true,
-  });
-  if (username === undefined) {
+  }, token);
+  if (username === undefined || token?.isCancellationRequested) {
     return undefined;
   }
   const password = await vscode.window.showInputBox({
     prompt: strings.auth.passwordPrompt,
     password: true,
     ignoreFocusOut: true,
-  });
-  if (password === undefined) {
+  }, token);
+  if (password === undefined || token?.isCancellationRequested) {
     return undefined;
   }
   lastUsername = username.trim();
   return { username: lastUsername, password };
 }
 
-/** 在途的凭据补录 Promise，按 authScopeKey 分组（单飞协调器状态）。 */
-const inflight = new Map<string, Promise<AuthCredentials | undefined>>();
+interface CredentialFlight {
+  promise: Promise<AuthCredentials | undefined>;
+  cancellation?: vscode.CancellationTokenSource;
+  waiters: number;
+}
+
+/** 同源请求共享弹窗；最后一个等待者离开才取消弹窗。 */
+const inflight = new Map<string, CredentialFlight>();
 
 /**
  * 单飞 key：`scheme://host:port`。port 由 authScopeOfUrl 补齐默认端口，
@@ -60,24 +70,53 @@ export function authScopeKey(scope?: AuthScope): string {
  * 否则发起一次弹窗并把 Promise 登记为在途，结算后（成功或取消）清除。
  * 未提供 scope 时不做共享，直接弹窗。
  */
-export function requestCredentials(scope?: AuthScope): Promise<AuthCredentials | undefined> {
-  if (!scope) {
+export function requestCredentials(scope?: AuthScope, signal?: AbortSignal): Promise<AuthCredentials | undefined> {
+  if (signal?.aborted) {
+    return Promise.resolve(undefined);
+  }
+  if (!scope && !signal) {
     return promptForCredentials();
   }
   const key = authScopeKey(scope);
-  const existing = inflight.get(key);
-  if (existing) {
-    return existing;
+  let flight = scope ? inflight.get(key) : undefined;
+  if (!flight) {
+    const cancellation = signal ? new vscode.CancellationTokenSource() : undefined;
+    const promise = showCredentialInputs(cancellation?.token).finally(() => {
+      if (inflight.get(key)?.promise === promise) {
+        inflight.delete(key);
+      }
+      cancellation?.dispose();
+    });
+    flight = { promise, cancellation, waiters: 0 };
+    if (scope) {
+      inflight.set(key, flight);
+    }
   }
-  const promise = promptForCredentials().finally(() => {
-    // 只清除自己登记的那一项：若上一轮结算后同 key 已发起新弹窗，
-    // 不能误删新一轮的在途 Promise。
-    if (inflight.get(key) === promise) {
-      inflight.delete(key);
+  const current = flight;
+  current.waiters += 1;
+  if (!signal) {
+    return current.promise.finally(() => { current.waiters -= 1; });
+  }
+  let onAbort: () => void;
+  return new Promise<AuthCredentials | undefined>((resolve, reject) => {
+    onAbort = () => {
+      current.waiters -= 1;
+      if (current.waiters === 0) {
+        if (inflight.get(key) === current) {
+          inflight.delete(key);
+        }
+        current.cancellation?.cancel();
+      }
+      resolve(undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    current.promise.then(resolve, reject);
+  }).finally(() => {
+    signal.removeEventListener('abort', onAbort);
+    if (!signal.aborted) {
+      current.waiters -= 1;
     }
   });
-  inflight.set(key, promise);
-  return promise;
 }
 
 /**
@@ -87,8 +126,9 @@ export function requestCredentials(scope?: AuthScope): Promise<AuthCredentials |
  */
 export function credentialProvider(
   scope?: AuthScope,
+  signal?: AbortSignal,
 ): (requested?: AuthScope) => Promise<AuthCredentials | undefined> {
-  return (requested?: AuthScope) => requestCredentials(requested ?? scope);
+  return (requested?: AuthScope) => requestCredentials(requested ?? scope, signal);
 }
 
 /** 仅供测试：清空内存中的用户名缓存。 */

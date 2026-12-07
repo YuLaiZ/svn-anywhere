@@ -14,7 +14,12 @@ function privateDirectory(path: string): void {
   }
 }
 
-function canonicalPath(path: string): string {
+/**
+ * 规范化为真实绝对路径：已存在的部分解析符号链接，尚不存在的末级路径取最近
+ * 现存祖先的真实路径再拼接余下段。只用于存在性与类型判断；比较两个路径是否
+ * 重叠用 overlappingWorkspaces，它还处理 macOS 的大小写折叠。
+ */
+export function canonicalPath(path: string): string {
   let current = resolve(path);
   const suffix: string[] = [];
   for (;;) {
@@ -47,8 +52,30 @@ export function overlappingWorkspaces(left: string, right: string): boolean {
   return within(a, b) || within(b, a);
 }
 
+/** 按资源键同样的规范化判断 path 是否位于 container 之内（含相等）。 */
+export function workspaceContains(container: string, path: string): boolean {
+  return within(lockPath(container), lockPath(path));
+}
+
+/** 互斥键的种类：路径键对应文件系统路径，仓库键对应一个版本库。 */
+export type LockKeyKind = 'path' | 'repo';
+
+/** 仓库键的前缀。路径键是绝对路径，不会以它开头。 */
+export const REPO_LOCK_KEY_PREFIX = 'repo:';
+
+/** 仓库键：按仓库 UUID 标识一个版本库，与任何路径键互不冲突。 */
+export function repoLockKey(repositoryUuid: string): string {
+  return REPO_LOCK_KEY_PREFIX + repositoryUuid;
+}
+
+/** 是否仓库键。旧记录没有键种类字段，按前缀识别。 */
+export function isRepoLockKey(key: string): boolean {
+  return key.startsWith(REPO_LOCK_KEY_PREFIX);
+}
+
 export interface WorkspaceLease {
   key: string;
+  kind: LockKeyKind;
   helper: string;
   fds: readonly number[];
   close(): void;
@@ -97,6 +124,17 @@ export function workspaceLeasesForCommand(args: readonly string[], cwd: string |
     .map(({ lease }) => lease);
 }
 
+/**
+ * 显式绑定：把指定操作登记的租约交给子进程，不查写命令白名单，也不扫参数。
+ * 可执行文件不限于 svn。操作尚未取得租约或已释放时抛错——显式绑定的调用点
+ * 都在租约内派发，拿不到租约说明调用顺序有误，不能让子进程无锁运行。
+ */
+export function workspaceLeasesForOperation(operationId: string): WorkspaceLease[] {
+  const owner = activeLeases.get(operationId);
+  if (!owner) throw new Error(`操作 ${operationId} 没有持有工作副本租约`);
+  return [owner.lease];
+}
+
 export class WorkspaceLocks {
   private readonly directory: string;
 
@@ -105,7 +143,13 @@ export class WorkspaceLocks {
     privateDirectory(directory);
   }
 
-  acquire(key: string): WorkspaceLease | undefined {
+  /**
+   * 取得互斥键的租约。路径键对规范化后的目标取独占锁、对每级祖先取共享锁；
+   * 仓库键只由键的哈希命名单个锁文件并取独占锁，不做路径规范化——仓库键不是
+   * 路径，规范化会把它拼进当前工作目录而随进程漂移。被其他宿主占用时返回 undefined。
+   */
+  acquire(key: string, kind: LockKeyKind = 'path'): WorkspaceLease | undefined {
+    if (kind === 'repo') return this.acquireRepo(key);
     const canonical = lockPath(key);
     const resources: string[] = [canonical];
     for (let path = dirname(canonical); path !== resources.at(-1); path = dirname(path)) resources.push(path);
@@ -123,7 +167,26 @@ export class WorkspaceLocks {
       if (result.status === 1) return undefined;
       if (result.status !== 0) throw new Error('无法取得工作副本文件锁');
       acquired = true;
-      return { key: canonical, helper: this.helper, fds, close: () => fds.splice(0).forEach(closeSync) };
+      const held = fds.splice(0);
+      return { key: canonical, kind, helper: this.helper, fds: held, close: () => held.splice(0).forEach(closeSync) };
+    } finally {
+      if (!acquired) fds.forEach(closeSync);
+    }
+  }
+
+  private acquireRepo(key: string): WorkspaceLease | undefined {
+    const fds: number[] = [];
+    let acquired = false;
+    try {
+      const name = createHash('sha256').update(key).digest('hex') + '.lock';
+      fds.push(openSync(join(this.directory, name), constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600));
+      const result = spawnSync(this.helper, ['acquire', 'x'], { stdio: ['ignore', 'ignore', 'ignore', ...fds] });
+      if (result.error) throw result.error;
+      if (result.status === 1) return undefined;
+      if (result.status !== 0) throw new Error('无法取得版本库文件锁');
+      acquired = true;
+      const held = fds.splice(0);
+      return { key, kind: 'repo', helper: this.helper, fds: held, close: () => held.splice(0).forEach(closeSync) };
     } finally {
       if (!acquired) fds.forEach(closeSync);
     }

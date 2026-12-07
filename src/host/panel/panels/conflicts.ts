@@ -37,6 +37,15 @@ import {
   type HistoryUpdateTaskContext,
 } from '../../../core/historyUpdate';
 import {
+  describeSectionRange,
+  isMergeConflictContext,
+  type MergeConflictContext,
+} from '../../../core/merging';
+import {
+  isSwitchConflictContext,
+  type SwitchConflictContext,
+} from '../../../core/switching';
+import {
   getOperationRegistry,
   kindOf,
   lockKeyOf,
@@ -197,6 +206,18 @@ let taskRemovalSub: TaskRemovedSubscription | undefined;
  * 整副本扫描切到独立 local 作用域时清除。
  */
 let updateTaskContext: HistoryUpdateTaskContext | undefined;
+/**
+ * 合并任务上下文（仅 source='merge' 入口）：面板顶部展示来源 URL、
+ * 合并方式与各段范围。只展示，不从它生成冲突记录；整副本扫描切到
+ * 独立 local 作用域时清除。
+ */
+let mergeTaskContext: MergeConflictContext | undefined;
+/**
+ * 切换任务上下文（仅 source='switch' 入口）：面板顶部展示固定 revision、
+ * 原地址与目标地址。只展示，不从它生成冲突记录；整副本扫描切到独立
+ * local 作用域时清除。
+ */
+let switchTaskContext: SwitchConflictContext | undefined;
 /** 扫描取消通道（关闭面板不取消；重新扫描/取消动作才中止旧扫描进程）。 */
 let scanAbort: AbortController | undefined;
 /** 待确认动作（横幅确认；key + 类型 + 每次新请求的 requestId）。 */
@@ -366,7 +387,11 @@ function push(): void {
   if (extra.length > 0) {
     state.banners = [...extra, ...state.banners];
   }
-  const contextBadges = updateTaskContextBadges();
+  const contextBadges = [
+    ...updateTaskContextBadges(),
+    ...mergeTaskContextBadges(),
+    ...switchTaskContextBadges(),
+  ];
   if (contextBadges.length > 0) {
     state.headerBadges = [...(state.headerBadges ?? []), ...contextBadges];
   }
@@ -402,6 +427,61 @@ function updateTaskContextBadges(): NonNullable<PanelState['headerBadges']> {
       }
     : { text: strings.conflictPanel.updateContextPostUnknown, warn: true });
   return badges;
+}
+
+/**
+ * 合并任务上下文顶部徽标：来源 URL（过长由基座截断）、合并方式
+ * （自动合并 / 单修订 / 范围；起始值大于结束值标明反向）与各段实际
+ * 范围（describeSectionRange；反向段标明方向）。
+ */
+function mergeTaskContextBadges(): NonNullable<PanelState['headerBadges']> {
+  const context = mergeTaskContext;
+  if (context === undefined) {
+    return [];
+  }
+  const badges: NonNullable<PanelState['headerBadges']> = [
+    { text: format(strings.conflictPanel.mergeContextSource, { url: context.sourceUrl }) },
+  ];
+  const request = context.request;
+  if (request.kind === 'auto') {
+    badges.push({ text: strings.conflictPanel.mergeContextModeAuto });
+  } else if (request.kind === 'revision') {
+    badges.push({
+      text: format(strings.conflictPanel.mergeContextModeRevision, { revision: String(request.revision) }),
+    });
+  } else {
+    // 范围方式按用户输入先后展示；起始值大于结束值是反向合并，标明方向。
+    badges.push({
+      text: format(
+        request.start > request.end
+          ? strings.conflictPanel.mergeContextModeRangeReverse
+          : strings.conflictPanel.mergeContextModeRange,
+        { start: String(request.start), end: String(request.end) },
+      ),
+    });
+  }
+  for (const section of context.sections) {
+    const range = describeSectionRange(section);
+    badges.push(section.direction === 'reverse'
+      ? { text: format(strings.conflictPanel.mergeContextSectionReverse, { range }) }
+      : { text: range });
+  }
+  return badges;
+}
+
+/** 切换任务上下文顶部徽标：固定 revision、原地址与目标地址。 */
+function switchTaskContextBadges(): NonNullable<PanelState['headerBadges']> {
+  const context = switchTaskContext;
+  if (context === undefined) {
+    return [];
+  }
+  return [
+    {
+      text: format(strings.conflictPanel.switchContextRevision, { revision: String(context.revision) }),
+    },
+    { text: format(strings.conflictPanel.switchContextSource, { url: context.sourceUrl }) },
+    { text: format(strings.conflictPanel.switchContextTarget, { url: context.targetUrl }) },
+  ];
 }
 
 /* ---------------------------------------------------------------------------
@@ -1738,7 +1818,20 @@ export async function openConflictPanel(target: ConflictOpenTarget): Promise<voi
   updateTaskContext = target.source === 'update' && isHistoryUpdateTaskContext(target.taskContext)
     ? target.taskContext
     : undefined;
-  await recoverSession();
+  // 合并上下文（source='merge'）：同样只收通过形状校验的展示事实，
+  // 形状不符或缺失时不展示徽标，也不影响扫描。
+  mergeTaskContext = target.source === 'merge' && target.context !== undefined
+    && isMergeConflictContext(target.context)
+    ? target.context
+    : undefined;
+  // 切换上下文（source='switch'）：与合并同口径，只收校验通过的展示事实。
+  switchTaskContext = target.source === 'switch' && target.context !== undefined
+    && isSwitchConflictContext(target.context)
+      ? target.context
+      : undefined;
+  // 合并交接要求重新扫描：合并刚产生的冲突可能被该作用域的会话快照掩盖。
+  // 其他来源不带该标记，有缓存时照旧恢复。
+  await recoverSession({ forceScan: target.source === 'merge' && target.forceScan === true });
 }
 
 /**
@@ -1774,8 +1867,8 @@ async function recoverSession(options: { forceScan?: boolean } = {}): Promise<vo
   if (restored) {
     restoreNoticeFromTerminalPage(scope);
     push();
-    // 显式扫描动作（整副本扫描等）即使有缓存也必须按真实 SVN 重新扫描；
-    // 普通关闭重开只恢复缓存，不自动重扫。
+    // 显式扫描动作（整副本扫描等）与合并交接即使有缓存也必须按真实 SVN
+    // 重新扫描；普通关闭重开只恢复缓存，不自动重扫。
     if (options.forceScan === true) {
       await startScan(scope, fresh);
     }
@@ -2078,9 +2171,12 @@ async function scanWholeWorkCopy(): Promise<void> {
   // 整副本扫描是写锁下也放行的独立回扫入口（不进 switchSession 的
   // busy/writeLocked 拒绝分支）：同面板换范围，旧目标回包由模型代次 +
   // 作用域守卫丢弃，并强制真实扫描（不因缓存恢复而跳过本次动作）。
-  // 整副本是独立作用域页：P6 更新任务上下文只属于更新范围，切走后清除。
+  // 整副本是独立作用域页：更新/合并/切换任务上下文只属于原任务范围，
+  // 切走后一并清除。
   entryTarget = { source: 'local', wcRoot: scope.wcRoot, scopeRelPath: '.' };
   updateTaskContext = undefined;
+  mergeTaskContext = undefined;
+  switchTaskContext = undefined;
   await recoverSession({ forceScan: true });
 }
 
@@ -2117,6 +2213,8 @@ function onPanelDispose(): void {
   model = undefined;
   entryTarget = undefined;
   updateTaskContext = undefined;
+  mergeTaskContext = undefined;
+  switchTaskContext = undefined;
   pendingConfirm = undefined;
   resolveNotice = undefined;
   scanAbort = undefined;
@@ -2162,6 +2260,16 @@ export function conflictsSessionSnapshot(): {
     postNodeRevision?: number;
     outcome: string;
     conflictCount: number;
+  };
+  mergeConflictContext?: {
+    sourceUrl: string;
+    request: MergeConflictContext['request'];
+    sections: Array<{ direction: string; from: number; to: number; target: string }>;
+  };
+  switchConflictContext?: {
+    sourceUrl: string;
+    targetUrl: string;
+    revision: number;
   };
 } {
   const task = getActiveTask('conflicts');
@@ -2228,6 +2336,29 @@ export function conflictsSessionSnapshot(): {
           },
         }
       : {}),
+    ...(mergeTaskContext !== undefined
+      ? {
+          mergeConflictContext: {
+            sourceUrl: mergeTaskContext.sourceUrl,
+            request: mergeTaskContext.request,
+            sections: mergeTaskContext.sections.map((section) => ({
+              direction: section.direction,
+              from: section.from,
+              to: section.to,
+              target: section.target,
+            })),
+          },
+        }
+      : {}),
+    ...(switchTaskContext !== undefined
+      ? {
+          switchConflictContext: {
+            sourceUrl: switchTaskContext.sourceUrl,
+            targetUrl: switchTaskContext.targetUrl,
+            revision: switchTaskContext.revision,
+          },
+        }
+      : {}),
   };
 }
 
@@ -2246,6 +2377,8 @@ export function resetConflictPanelController(): void {
   model = undefined;
   entryTarget = undefined;
   updateTaskContext = undefined;
+  mergeTaskContext = undefined;
+  switchTaskContext = undefined;
   pendingConfirm = undefined;
   resolveNotice = undefined;
   confirmSeq = 0;

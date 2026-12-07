@@ -5,7 +5,13 @@
  * 时机与参数（宿主据此回显脱敏命令行）。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { runOrThrowWithRunner, type RunOptions, type RunResult } from '../src/core/svnCli';
+import {
+  authScopeOfUrl,
+  runOrThrowWithRunner,
+  runWithAuthRetryWithRunner,
+  type RunOptions,
+  type RunResult,
+} from '../src/core/svnCli';
 import { SvnError } from '../src/core/errors';
 
 const vscodeMock = vi.hoisted(() => ({
@@ -18,6 +24,86 @@ const runResult = (over: Partial<RunResult>): RunResult => ({
 });
 
 type Runner = NonNullable<Parameters<typeof runOrThrowWithRunner>[3]>;
+
+describe('runWithAuthRetry：带凭据补录，命令级失败返回结果而不抛错', () => {
+  /** 替身 runner 按真实 run 的契约工作：非零退出码也返回结果，只有预设了 error 才抛。 */
+  const resultFake = (): {
+    runner: Runner;
+    push(r: RunResult): void;
+    fail(error: Error): void;
+    calls: Array<{ args: string[] }>;
+  } => {
+    const responses: Array<RunResult | Error> = [];
+    const calls: Array<{ args: string[] }> = [];
+    const runner = (async (_svnPath: string, args: string[]) => {
+      calls.push({ args });
+      const next = responses.shift();
+      if (!next) throw new Error('runner 无预设响应');
+      if (next instanceof Error) throw next;
+      return next;
+    }) as Runner;
+    return { runner, push: (r) => responses.push(r), fail: (e) => responses.push(e), calls };
+  };
+  const scope = authScopeOfUrl('http://127.0.0.1:9141/svn/test')!;
+  const authFailure = runResult({ exitCode: 1, stderr: "svn: E170013: Unable to connect\nsvn: E215004: No more credentials or we tried too many times. Authentication failed" });
+
+  it('认证失败时补录并带凭据重试一次，成功后返回原始结果', async () => {
+    const fake = resultFake();
+    fake.push(authFailure);
+    fake.push(runResult({ stdout: 'locked.\n', exitCode: 0 }));
+    const getCredentials = vi.fn().mockResolvedValue({ username: 'yu', password: 's3cret' });
+    const result = await runWithAuthRetryWithRunner('svn', ['lock', '--non-interactive', '--', 'a.txt'], {
+      authScope: scope, getCredentials,
+    }, fake.runner);
+    expect(result.stdout).toBe('locked.\n');
+    expect(getCredentials).toHaveBeenCalledTimes(1);
+    expect(fake.calls.map((call) => call.args)).toEqual([
+      ['lock', '--non-interactive', '--', 'a.txt'],
+      ['lock', '--non-interactive', '--username', 'yu', '--password', 's3cret', '--', 'a.txt'],
+    ]);
+  });
+
+  it('补录后仍被拒绝：返回最后一次的结果（stdout、stderr 完整保留），不抛错', async () => {
+    const fake = resultFake();
+    fake.push(authFailure);
+    fake.push(runResult({ stdout: '', stderr: "svn: warning: W160035: Path '/trunk/a.txt' is already locked by user 'other'", exitCode: 1 }));
+    const result = await runWithAuthRetryWithRunner('svn', ['lock', '--non-interactive', '--', 'a.txt'], {
+      authScope: scope, getCredentials: async () => ({ username: 'yu', password: 's3cret' }),
+    }, fake.runner);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('W160035');
+  });
+
+  it('补录取消：返回首次失败的结果，不再重试', async () => {
+    const fake = resultFake();
+    fake.push(authFailure);
+    const result = await runWithAuthRetryWithRunner('svn', ['lock', '--non-interactive', '--', 'a.txt'], {
+      authScope: scope, getCredentials: async () => undefined,
+    }, fake.runner);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('E215004');
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it('权限拒绝不弹补录：返回失败结果，getCredentials 不被调用', async () => {
+    const fake = resultFake();
+    fake.push(runResult({ exitCode: 1, stderr: "svn: warning: W160039: Not authorized to perform lock operation on 'a.txt'" }));
+    const getCredentials = vi.fn();
+    const result = await runWithAuthRetryWithRunner('svn', ['lock', '--non-interactive', '--', 'a.txt'], {
+      authScope: scope, getCredentials,
+    }, fake.runner);
+    expect(result.exitCode).toBe(1);
+    expect(getCredentials).not.toHaveBeenCalled();
+  });
+
+  it('进程级失败（超时、取消等没有结果的错误）仍然抛出', async () => {
+    const fake = resultFake();
+    fake.fail(new SvnError({ message: 'SVN 操作超时', command: ['lock'], exitCode: 1, stderr: 'svn: E175012: timed out', code: 'TIMEOUT' }));
+    await expect(runWithAuthRetryWithRunner('svn', ['lock', '--non-interactive', '--', 'a.txt'], {
+      authScope: scope, getCredentials: async () => ({ username: 'yu', password: 's3cret' }),
+    }, fake.runner)).rejects.toBeInstanceOf(SvnError);
+  });
+});
 
 describe('runOrThrow 认证重试（F66/F67）', () => {
   const runFake = (): {

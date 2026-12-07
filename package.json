@@ -2,7 +2,7 @@
   "name": "svn-anywhere",
   "displayName": "SVN Anywhere",
   "description": "在 VS Code 里管理任意布局的 SVN 工作副本",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "publisher": "yulaiz",
   "private": true,
   "engines": {
@@ -34,7 +34,13 @@
     "onCommand:svnAnywhere.toggleInlineBlame",
     "onCommand:svnAnywhere.checkout",
     "onCommand:svnAnywhere.importLocal",
-    "onCommand:svnAnywhere.diskUsage"
+    "onCommand:svnAnywhere.diskUsage",
+    "onCommand:svnAnywhere.switchWorkingCopy",
+    "onCommand:svnAnywhere.mergePreview",
+    "onCommand:svnAnywhere.exportDirectory",
+    "onCommand:svnAnywhere.testCredentials",
+    "onCommand:svnAnywhere.editProperties",
+    "onCommand:svnAnywhere.showLocks"
   ],
   "contributes": {
     "submenus": [
@@ -163,6 +169,36 @@
         "command": "svnAnywhere.diskUsage",
         "title": "磁盘治理",
         "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.switchWorkingCopy",
+        "title": "切换（换分支或地址）",
+        "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.mergePreview",
+        "title": "合并预览",
+        "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.exportDirectory",
+        "title": "导出目录",
+        "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.testCredentials",
+        "title": "测试凭据",
+        "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.editProperties",
+        "title": "编辑属性",
+        "category": "SVN Anywhere"
+      },
+      {
+        "command": "svnAnywhere.showLocks",
+        "title": "锁定信息",
+        "category": "SVN Anywhere"
       }
     ],
     "menus": {
@@ -216,6 +252,14 @@
           "group": "1_info@6"
         },
         {
+          "command": "svnAnywhere.editProperties",
+          "group": "1_info@7"
+        },
+        {
+          "command": "svnAnywhere.showLocks",
+          "group": "1_info@8"
+        },
+        {
           "command": "svnAnywhere.commit",
           "group": "2_commit@1"
         },
@@ -265,6 +309,16 @@
           "group": "4_advanced@2"
         },
         {
+          "command": "svnAnywhere.switchWorkingCopy",
+          "when": "explorerResourceIsFolder",
+          "group": "4_advanced@3"
+        },
+        {
+          "command": "svnAnywhere.mergePreview",
+          "when": "explorerResourceIsFolder",
+          "group": "4_advanced@4"
+        },
+        {
           "command": "svnAnywhere.showOutput",
           "group": "4_advanced@9"
         },
@@ -275,6 +329,11 @@
         {
           "command": "svnAnywhere.importLocal",
           "group": "4_obtain@2"
+        },
+        {
+          "command": "svnAnywhere.exportDirectory",
+          "when": "explorerResourceIsFolder",
+          "group": "4_obtain@3"
         },
         {
           "command": "svnAnywhere.diskUsage",
@@ -347,6 +406,24 @@
         },
         {
           "command": "svnAnywhere.diskUsage"
+        },
+        {
+          "command": "svnAnywhere.switchWorkingCopy"
+        },
+        {
+          "command": "svnAnywhere.mergePreview"
+        },
+        {
+          "command": "svnAnywhere.exportDirectory"
+        },
+        {
+          "command": "svnAnywhere.testCredentials"
+        },
+        {
+          "command": "svnAnywhere.editProperties"
+        },
+        {
+          "command": "svnAnywhere.showLocks"
         }
       ]
     },

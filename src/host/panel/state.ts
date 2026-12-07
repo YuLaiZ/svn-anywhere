@@ -97,6 +97,12 @@ export interface FormFieldSpec {
   disabled?: boolean;
   error?: string;
   help?: string;
+  /**
+   * 显式占位提示：textarea 缺省用 help 作占位（既有提交说明行为），
+   * 声明 placeholder 后 help 不再兼作占位，改为渲染成字段下方的帮助
+   * 文字（多行字段的持久说明与占位提示分离）。
+   */
+  placeholder?: string;
 }
 
 export interface FormSpec {
@@ -290,8 +296,8 @@ export interface TableSpec {
   loadMoreAction?: ActionSpec;
   /** append 模式加载更多旁的本次/累计计数（缺省只渲染按钮）。 */
   loadMoreInfo?: TableLoadMoreInfo;
-  /** 无任何条目时的空态。 */
-  empty: { title: string; detail?: string };
+  /** 无任何条目时的空态；action 为空态内嵌动作（如「新增属性」）。 */
+  empty: { title: string; detail?: string; action?: ActionSpec };
   /** 有条目但筛选后无匹配的空态。 */
   filterEmpty?: { title: string; detail?: string };
   /**
@@ -680,12 +686,22 @@ export interface DetailCopyWindowSpec {
   note?: string;
 }
 
-/** 详情段：键值段、文本段、预格式段、动作、变更路径与复制窗口；动态值全部预转义。 */
+/** 详情段：键值段、文本段、预格式段、表单段、动作、变更路径与复制窗口；动态值全部预转义。 */
 export type DetailSectionSpec =
   | { kind: 'kv'; heading?: string; entries: DetailKeyValueSpec[] }
   | { kind: 'text'; heading?: string; paragraphs: string[] }
   | { kind: 'pre'; heading?: string; text: string }
   | { kind: 'actions'; actions: ActionSpec[] }
+  | {
+    /**
+     * 通用表单段：整体复用 FormSpec 的字段结构（文本/多行/下拉/勾选、
+     * 错误与帮助文字），渲染进详情区。输入仍走 syncInput 通道（fieldId
+     * 参与输入序号防回退），字段禁用与占用态守卫同源。
+     */
+    kind: 'form';
+    heading?: string;
+    form: FormSpec;
+  }
   | {
     kind: 'paths';
     heading?: string;

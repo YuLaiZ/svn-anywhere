@@ -12,13 +12,19 @@ import { commandCleanup } from './cleanup';
 import { commandCommit } from './commit';
 import { commandDelete } from './delete';
 import { commandDiskUsage } from './diskUsage';
+import { commandExportDirectory } from './exportDir';
+import { commandTestCredentials } from './credentials';
 import { commandRecoverOperation } from './recoverOperation';
 import { commandDepth, setDepthPanelContext } from '../panel/panels/depth';
+import { commandMergePreview, setMergePanelContext } from '../panel/panels/merge';
+import { commandEditProperties, setPropertyPanelContext } from '../panel/panels/properties';
+import { commandShowLocks, setLockPanelContext } from '../panel/panels/locks';
 import { commandEditIgnore } from './ignore';
 import { commandImportLocal } from './importDir';
 import { commandMove } from './move';
 import { type CommandHandler, registerCommand } from './registry';
 import { commandRelocate } from './relocate';
+import { commandSwitchWorkingCopy } from './switch';
 import { commandShowRemoteInfo } from './remoteInfo';
 import { commandRefreshStatus } from './refreshStatus';
 import { commandReveal } from './reveal';
@@ -42,6 +48,8 @@ import type { OutputKind } from '../output';
 const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: OutputKind }> = [
   { id: 'svnAnywhere.showStatus', handler: commandShowStatus, kind: 'status' },
   { id: 'svnAnywhere.showRemoteInfo', handler: commandShowRemoteInfo, kind: 'other' },
+  { id: 'svnAnywhere.editProperties', handler: commandEditProperties, kind: 'property' },
+  { id: 'svnAnywhere.showLocks', handler: commandShowLocks, kind: 'lock' },
   { id: 'svnAnywhere.commit', handler: commandCommit, kind: 'commit' },
   { id: 'svnAnywhere.update', handler: commandUpdate, kind: 'update' },
   { id: 'svnAnywhere.editDepth', handler: commandDepth, kind: 'other' },
@@ -50,6 +58,8 @@ const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: Outpu
   { id: 'svnAnywhere.cleanup', handler: commandCleanup, kind: 'other' },
   { id: 'svnAnywhere.relocate', handler: commandRelocate, kind: 'other' },
   { id: 'svnAnywhere.editIgnore', handler: commandEditIgnore, kind: 'commit' },
+  { id: 'svnAnywhere.switchWorkingCopy', handler: commandSwitchWorkingCopy, kind: 'merge' },
+  { id: 'svnAnywhere.mergePreview', handler: commandMergePreview, kind: 'merge' },
   { id: 'svnAnywhere.showOutput', handler: commandShowOutput, kind: 'other' },
   { id: 'svnAnywhere.add', handler: commandAdd, kind: 'other' },
   { id: 'svnAnywhere.delete', handler: commandDelete, kind: 'other' },
@@ -58,7 +68,9 @@ const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: Outpu
   { id: 'svnAnywhere.revealInFinder', handler: commandReveal, kind: 'other' },
   { id: 'svnAnywhere.checkout', handler: commandCheckout, kind: 'checkout' },
   { id: 'svnAnywhere.importLocal', handler: commandImportLocal, kind: 'import' },
+  { id: 'svnAnywhere.exportDirectory', handler: commandExportDirectory, kind: 'checkout' },
   { id: 'svnAnywhere.diskUsage', handler: commandDiskUsage, kind: 'disk' },
+  { id: 'svnAnywhere.testCredentials', handler: commandTestCredentials, kind: 'other' },
 ];
 
 /**
@@ -88,6 +100,10 @@ export async function registerAllCommands(context: vscode.ExtensionContext): Pro
   // P4 磁盘治理面板（面板创建上下文；命令入口在阶段 3 任务 6 接入）。
   setDiskPanelContext(context);
   setDepthPanelContext(context);
+  // 属性编辑面板与文件锁面板（面板创建上下文；命令入口在命令总表登记）。
+  setPropertyPanelContext(context);
+  setLockPanelContext(context);
+  setMergePanelContext(context);
   // P3 草稿存储（检出/导入面板共用，执行器预命令出口与面板恢复同源）。
   setDraftStorage(context.globalState);
   // P4 扫描中断持久化标记（扫描开始写入、结算清除、重启读取消费）。

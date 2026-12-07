@@ -238,6 +238,52 @@ export const BROWSE_TEXT_DEFAULTS = {
   urlCopiedLog: '已复制节点 URL：{url}',
   metadataProgressLine: '元数据补全中：已补全 {completed} / {total}',
   selectedSummary: '已选择：{name}',
+  /* ---------------- 仓库写入（创建分支/标签与限范围内删除） ---------------- */
+  createBranchAction: '创建分支 / 标签',
+  deleteNodeAction: '删除节点',
+  branchFormHeading: '创建分支 / 标签',
+  branchActionLabel: '操作',
+  branchActionBranch: '分支',
+  branchActionTag: '标签',
+  branchNameLabel: '新名称',
+  branchParentLabel: '目标父目录',
+  branchParentCustom: '手动输入…',
+  branchCustomParentLabel: '自定义父目录',
+  branchCustomParentPlaceholder: '例如 releases/1.0',
+  branchMessageLabel: '提交说明',
+  branchMessageHelp: '支持多行；经私有临时文件传给 svnmucc，不进入命令行。',
+  branchSubmit: '发起创建',
+  branchCancel: '取消草稿',
+  branchConfirmTitle: '确认创建分支 / 标签',
+  branchConfirmSourceUrl: '来源 URL',
+  branchConfirmSourceRevision: '来源 revision',
+  branchConfirmParent: '目标父目录',
+  branchConfirmTarget: '完整新路径',
+  branchConfirmConfirm: '确认创建',
+  branchConfirmCancel: '取消',
+  deleteConfirmTitle: '确认删除',
+  deleteConfirmUrl: '完整 URL',
+  deleteConfirmConfirm: '确认删除',
+  deleteConfirmCancel: '取消',
+  deleteDefaultMessage: '删除节点：{path}',
+  createdNotice: '已创建：{path}（r{revision}）',
+  deletedNotice: '已删除：{path}（r{revision}）',
+  createdWithoutReceiptMessage: '已创建：{path}（未解析到提交回执，可从变更日志核对）',
+  deletedWithoutReceiptMessage: '已删除：{path}（未解析到提交回执，可从变更日志核对）',
+  writeRunningTitle: '正在写入仓库…',
+  writeRunningBadge: '写入进行中',
+  targetExistsMessage: '目标已存在。',
+  modifiedAfterConfirmMessage: '目标在确认后被修改，请刷新后重试。',
+  stateChangedMessage: '目标状态已变化，请刷新后重试。',
+  permissionDeniedMessage: '没有执行该操作的权限。',
+  svnmuccMissingMessage: '未找到与 svn 配套的 svnmucc，无法执行仓库写入；浏览不受影响。',
+  nameRequiredMessage: '请输入新名称。',
+  nameInvalidMessage: '名称不能包含 /，也不能是 . 或 ..。',
+  parentRequiredMessage: '请选择或输入目标父目录。',
+  parentInvalidMessage: '父目录不能包含 . 或 .. 段。',
+  messageRequiredMessage: '当前设置不允许空提交说明，请输入说明。',
+  scopeChangedMessage: '仓库范围与确认时不一致，已取消执行；请刷新后重试。',
+  writeFailedMessage: '写入失败：{message}',
 } as const;
 
 type BrowseTextKey = keyof typeof BROWSE_TEXT_DEFAULTS;
@@ -270,6 +316,8 @@ export class BrowseModel {
   private rootUrl = '';
   private rootKey: string | undefined;
   private snapshotRevision: number | undefined;
+  /** 浏览根的仓库相对路径（仓库根为空串）；独立于节点表，根刷新清空树后仍可读。 */
+  private rootRelativePath: string | undefined;
   private repositoryRootUrl: string | undefined;
   private repositoryUuid: string | undefined;
   /** 入口节点为文件时 info 回包的文件大小（详情「文件大小」与资源预算）。 */
@@ -306,6 +354,7 @@ export class BrowseModel {
     this.rootError = undefined;
     this.rootKey = undefined;
     this.snapshotRevision = restore?.snapshotRevision;
+    this.rootRelativePath = undefined;
     this.rootSizeBytes = undefined;
     this.nodes.clear();
     this.selectedKey = undefined;
@@ -332,6 +381,7 @@ export class BrowseModel {
     this.rootError = undefined;
     this.rootKey = node.rawUrl;
     this.snapshotRevision = node.snapshotRevision;
+    this.rootRelativePath = node.relativePath;
     this.repositoryRootUrl = node.repositoryRootUrl;
     this.repositoryUuid = node.repositoryUuid;
     this.rootSizeBytes = node.kind === 'file' ? sizeBytes : undefined;
@@ -362,6 +412,7 @@ export class BrowseModel {
     this.rootError = undefined;
     this.rootKey = newRootKey;
     this.snapshotRevision = node.snapshotRevision;
+    this.rootRelativePath = node.relativePath;
     this.repositoryRootUrl = node.repositoryRootUrl;
     this.repositoryUuid = node.repositoryUuid;
     // 文件根的 sizeBytes 随刷新回包更新（与 applyRootInfo 同口径）。
@@ -411,6 +462,11 @@ export class BrowseModel {
 
   get snapshotRevisionValue(): number | undefined {
     return this.snapshotRevision;
+  }
+
+  /** 浏览根的仓库相对路径；入口 info 尚未返回时为 undefined。 */
+  get rootRelativePathValue(): string | undefined {
+    return this.rootRelativePath;
   }
 
   get repositoryUuidValue(): string | undefined {
@@ -804,6 +860,23 @@ export class BrowseModel {
     return { kind: 'detail', detail: { nodeKey: key, detailSeq: node.detailSeq }, removed: [] };
   }
 
+  /**
+   * 仓库写操作成功后的定位（创建选中新节点、删除回到父节点）：登记待选中
+   * 路径（相对浏览根，根为空串），并把祖先目录链登记为待展开——与重开
+   * 恢复同一条推进通道（根刷新会清空展开状态，深层目标要等各级目录读取
+   * 完成才能被选中）；目标不在浏览树内时保留待选中状态，不阻塞其余推进。
+   */
+  queueSelectPath(relativePath: string): void {
+    this.pendingSelectPath = relativePath;
+    const segments = relativePath === '' ? [] : relativePath.split('/');
+    for (let end = segments.length - 1; end >= 1; end -= 1) {
+      const ancestor = segments.slice(0, end).join('/');
+      if (!this.pendingExpandPaths.includes(ancestor)) {
+        this.pendingExpandPaths.push(ancestor);
+      }
+    }
+  }
+
   /* ------------------------- 元数据补全（两段式第二段） ------------------------- */
 
   /** 取元数据补全任务（总数受并发上限约束，跨节点共享）。 */
@@ -1008,8 +1081,11 @@ export class BrowseModel {
   /* ------------------------- 提示（banner） ------------------------- */
 
   /** 控制器推送持久提示（认证取消、打开文件失败等）；返回 banner ID。 */
-  pushNotice(level: BannerSpec['level'], title: string, detail?: string): string {
-    const id = `browseNotice-${++this.noticeSeq}`;
+  pushNotice(level: BannerSpec['level'], title: string, detail?: string, noticeId?: string): string {
+    const id = noticeId ?? `browseNotice-${++this.noticeSeq}`;
+    if (noticeId !== undefined) {
+      this.dismissNotice(noticeId);
+    }
     const banner: BannerSpec = { id, level, title };
     if (detail !== undefined) {
       banner.detail = detail;

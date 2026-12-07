@@ -880,15 +880,92 @@ export function parsePropertyValuesXml(xml: string): Record<string, Buffer> {
       if (typeof property.name !== 'string') {
         continue;
       }
-      const text = typeof property['#text'] === 'string' ? property['#text'] : '';
-      if (property.encoding === 'base64') {
-        result[property.name] = Buffer.from(text.replace(/\s+/g, ''), 'base64');
-      } else {
-        result[property.name] = Buffer.from(text, 'utf8');
-      }
+      result[property.name] = decodePropertyItem(property).value;
     }
   }
   return result;
+}
+
+/** 一条属性在 XML 里的形态。 */
+interface PropertyItem {
+  name?: string;
+  encoding?: string;
+  '#text'?: string;
+}
+
+/**
+ * 属性值解码：`encoding="base64"` 的值去掉空白后按 base64 解码并标记为二进制，
+ * 其余按 UTF-8 原文。
+ */
+function decodePropertyItem(property: PropertyItem): { value: Buffer; binary: boolean } {
+  const text = typeof property['#text'] === 'string' ? property['#text'] : '';
+  if (property.encoding === 'base64') {
+    return { value: Buffer.from(text.replace(/\s+/g, ''), 'base64'), binary: true };
+  }
+  return { value: Buffer.from(text, 'utf8'), binary: false };
+}
+
+/** 严格解析出的一个节点的属性。 */
+export interface PropertyListEntry {
+  name: string;
+  /** 原始字节。 */
+  value: Buffer;
+  /** SVN 以 base64 输出的值：含控制字符、NUL 或非 UTF-8 字节。 */
+  binary: boolean;
+}
+
+export interface PropertyListTarget {
+  /** `target/@path`：SVN 原样回显传入的路径形态，相对或绝对取决于调用方式。 */
+  path: string;
+  properties: PropertyListEntry[];
+}
+
+/**
+ * 严格单目标解析（属性编辑用）：与 parsePropertyValuesXml 共用解析选项和值
+ * 解码，差别在于输出不合规时抛错而不是静默返回空结果。
+ * - XML 无法解析或没有以 `</properties>` 完整收尾：抛错；
+ * - `target` 多于一个：抛错，不取第一个；
+ * - 没有任何属性的目标不输出 `target`：返回 undefined，与「读取失败」区分开；
+ * - 属性缺少名称：抛错。
+ * 不做 XML 合法性校验：SVN 会输出 XML 1.0 之外的合法属性值字符，校验会误拒。
+ */
+export function parsePropertyTargetXml(xml: string): PropertyListTarget | undefined {
+  if (!/<\/properties>\s*$/.test(xml)) {
+    throw new Error('属性列表输出不完整');
+  }
+  let parsed: {
+    properties?: {
+      target?: Array<{ path?: string; property?: Array<PropertyItem> }>;
+    };
+  };
+  try {
+    parsed = propertyParser.parse(xml) as typeof parsed;
+  } catch {
+    throw new Error('属性列表输出无法解析');
+  }
+  // 解析器对残缺的 XML 也不报错：没有解析出 properties 节点就不是属性列表。
+  if (!parsed || typeof parsed !== 'object' || !('properties' in parsed)) {
+    throw new Error('属性列表输出无法解析');
+  }
+  const targets = parsed.properties?.target ?? [];
+  if (targets.length > 1) {
+    throw new Error('属性列表包含多个目标');
+  }
+  const target = targets[0];
+  if (!target) {
+    return undefined;
+  }
+  if (typeof target.path !== 'string') {
+    throw new Error('属性列表缺少目标路径');
+  }
+  const properties: PropertyListEntry[] = [];
+  for (const property of target.property ?? []) {
+    if (typeof property.name !== 'string') {
+      throw new Error('属性列表里有属性缺少名称');
+    }
+    properties.push({ name: property.name, ...decodePropertyItem(property) });
+  }
+  return { path: target.path, properties };
 }
 
 function propertyValue(map: Readonly<Record<string, Buffer>>, name: string): PropertyValue {

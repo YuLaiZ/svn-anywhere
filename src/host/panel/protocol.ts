@@ -195,7 +195,18 @@ export type Intent =
   | { kind: 'authenticateConflictSource' }
   /* ---------------- 表格配套（通用） ---------------- */
   | { kind: 'setSort'; key: string; direction: 'asc' | 'desc' }
-  | { kind: 'setPage'; page: number };
+  | { kind: 'setPage'; page: number }
+  /* ---------------- 属性编辑（行 id 即属性名，编辑表单经 syncInput 同步） ---------------- */
+  | { kind: 'selectProperty'; id: string }
+  | { kind: 'newProperty' | 'cancelEdit' | 'saveProperty' | 'deleteProperty' }
+  /* ---------------- 文件锁（行 id 即 SVN 回显路径；动作目标由宿主从选中行映射） ---------------- */
+  | { kind: 'selectLockFile' | 'queryLock'; id: string }
+  | { kind: 'lockFile' | 'unlockFile' | 'stealLock' | 'forceUnlock' }
+  /* ---------------- 合并预览（来源/方式/范围输入经 syncInput 同步；动作目标由宿主从会话映射） ---------------- */
+  | { kind: 'mergePreview' | 'mergeConfirm' | 'cancelMergeReview' | 'openMergeConflicts' }
+  /* ---------------- 仓库浏览写入（仅稳定 nodeId；表单输入经 syncInput 同步） ---------------- */
+  | { kind: 'openBrowserBranchForm' | 'openBrowserDelete'; nodeId: string }
+  | { kind: 'submitBrowserBranch' | 'confirmBrowserCreate' | 'confirmBrowserDelete' | 'cancelBrowserWrite' };
 
 /** 宿主 → 视图：整段渲染（宿主已本地化并转义的 HTML）。 */
 export interface RenderMessage {
@@ -276,6 +287,13 @@ export const M4_INTENT_KINDS = [
   'copyBrowserNodeUrl',
   'openRemoteNode',
   'openHistoryFromBrowser',
+  // 仓库浏览写入（创建分支/标签与限范围内删除）
+  'openBrowserBranchForm',
+  'submitBrowserBranch',
+  'confirmBrowserCreate',
+  'openBrowserDelete',
+  'confirmBrowserDelete',
+  'cancelBrowserWrite',
   // P6 历史与比较
   'selectHistoryRevision',
   'toggleHistoryRevision',
@@ -340,6 +358,9 @@ const INTENT_KINDS = new Set<string>([
   ...M4_INTENT_KINDS,
   'setDepthTab', 'toggleDepthNode', 'applyDepthPreview', 'previewDepth', 'clearDepthDraft', 'verifyDepth',
   'discardDepthRemainder', 'loadDepthRows',
+  'selectProperty', 'newProperty', 'cancelEdit', 'saveProperty', 'deleteProperty',
+  'selectLockFile', 'queryLock', 'lockFile', 'unlockFile', 'stealLock', 'forceUnlock',
+  'mergePreview', 'mergeConfirm', 'cancelMergeReview', 'openMergeConflicts',
 ]);
 
 /** 提交面板视图切换的合法取值。 */
@@ -493,7 +514,31 @@ function parseIntent(raw: unknown): { ok: true; intent: Intent } | { ok: false; 
     case 'openWorkCopyTerminal':
     case 'openConflictDiff':
     case 'openConflictEditor':
-    case 'authenticateConflictSource': {
+    case 'authenticateConflictSource':
+    // 属性编辑：新增/取消/保存/删除只改宿主会话状态或由宿主映射目标，
+    // 意图不携带属性名（删除目标按当前选中行映射）。
+    case 'newProperty':
+    case 'cancelEdit':
+    case 'saveProperty':
+    case 'deleteProperty':
+    // 文件锁：四个锁动作只改宿主会话状态或由宿主映射目标，
+    // 意图不携带路径（动作目标按当前选中行映射）。
+    case 'lockFile':
+    case 'unlockFile':
+    case 'stealLock':
+    case 'forceUnlock':
+    // 合并预览：预览/确认/取消复核/处理冲突都是无参动作，
+    // 来源、方式与范围由宿主从会话草稿映射，视图不传路径。
+    case 'mergePreview':
+    case 'mergeConfirm':
+    case 'cancelMergeReview':
+    case 'openMergeConflicts':
+    // 仓库浏览写入：提交表单 / 确认创建 / 确认删除 / 取消草稿都是
+    // 无参动作，目标由宿主从会话草稿映射，视图不传路径。
+    case 'submitBrowserBranch':
+    case 'confirmBrowserCreate':
+    case 'confirmBrowserDelete':
+    case 'cancelBrowserWrite': {
       // 无参意图：case 标签联合到判别联合的直接构造在类型层不可表达
       // （宽 kind 无法匹配单一成员），此处集中一次断言；带载荷意图各有
       // 独立校验分支，白名单与单测双重覆盖此列表。
@@ -640,7 +685,9 @@ function parseIntent(raw: unknown): { ok: true; intent: Intent } | { ok: false; 
     case 'loadMoreBrowserNode':
     case 'copyBrowserNodeUrl':
     case 'openRemoteNode':
-    case 'openHistoryFromBrowser': {
+    case 'openHistoryFromBrowser':
+    case 'openBrowserBranchForm':
+    case 'openBrowserDelete': {
       const nodeId = readString(raw, 'nodeId', label);
       return nodeId.ok
         ? {
@@ -654,7 +701,9 @@ function parseIntent(raw: unknown): { ok: true; intent: Intent } | { ok: false; 
                 | 'loadMoreBrowserNode'
                 | 'copyBrowserNodeUrl'
                 | 'openRemoteNode'
-                | 'openHistoryFromBrowser',
+                | 'openHistoryFromBrowser'
+                | 'openBrowserBranchForm'
+                | 'openBrowserDelete',
               nodeId: nodeId.value,
             },
           }
@@ -673,6 +722,21 @@ function parseIntent(raw: unknown): { ok: true; intent: Intent } | { ok: false; 
               id: id.value,
             },
           }
+        : { ok: false, reason: id.message };
+    }
+    /* ---------------- 属性编辑：选中行（行 id 即属性名） ---------------- */
+    case 'selectProperty': {
+      const id = readString(raw, 'id', label);
+      return id.ok
+        ? { ok: true, intent: { kind: 'selectProperty', id: id.value } }
+        : { ok: false, reason: id.message };
+    }
+    /* ---------------- 文件锁：选中行与重新查询（行 id 即 SVN 回显路径） ---------------- */
+    case 'selectLockFile':
+    case 'queryLock': {
+      const id = readString(raw, 'id', label);
+      return id.ok
+        ? { ok: true, intent: { kind: kind as 'selectLockFile' | 'queryLock', id: id.value } }
         : { ok: false, reason: id.message };
     }
     case 'setHistoryFilter': {
