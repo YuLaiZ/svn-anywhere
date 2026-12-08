@@ -169,9 +169,16 @@ vi.mock('../src/core/svnCli', async (importOriginal) => {
   return { ...actual, run: vi.fn(), runOrThrow: vi.fn() };
 });
 
-vi.mock('../src/host/auth', () => ({
-  credentialProvider: () => vi.fn(),
-}));
+vi.mock('../src/host/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/auth')>();
+  return {
+    ...actual,
+    credentialProvider: () => vi.fn(),
+    authRunOptions: (scope?: Parameters<typeof actual.authRunOptions>[0]) => (
+      scope ? { authScope: scope, getCredentials: vi.fn() } : {}
+    ),
+  };
+});
 
 // 比较结果区/导出/检出交接的外部依赖：控制器接线只断言「按契约调用」，
 // 真实 svn 快照比较与导出由 snapshotModel/snapshotView 与 historyCommand
@@ -1211,6 +1218,44 @@ describe('复制与比较接线', () => {
     fakePanel().sendIntent({ kind: 'copyHistoryText', copyKind: 'nodeUrl', id: 'r41' });
     await waitFor(() => vscodeMock.clipboard.length === 3);
     expect(vscodeMock.clipboard[2]).toBe(NODE);
+  });
+
+  it('copyHistoryText：URL 含百分号编码时写入解码后的可读地址', async () => {
+    const encodedRoot = 'https://example.com/svn/%E4%B8%AD%E6%96%87';
+    const encodedNode = `${encodedRoot}/%E7%9B%AE%E5%BD%95/a.txt`;
+    infoHandler = () => ({
+      ok: true,
+      xml: infoXml(encodedNode, 42, 'file', encodedRoot),
+    });
+    logHandler = () => ({ ok: true, xml: logXml([{ revision: 41 }]) });
+    await openHistoryPanel(localTarget({
+      url: encodedNode,
+      repositoryRootUrl: encodedRoot,
+      relativePath: '目录/a.txt',
+    }));
+    await waitFor(() => historySessionSnapshot().hasLoadedData === true);
+
+    fakePanel().sendIntent({ kind: 'copyHistoryText', copyKind: 'nodeUrl', id: 'r41' });
+    await waitFor(() => vscodeMock.clipboard.length === 1);
+    expect(vscodeMock.clipboard[0]).toBe('https://example.com/svn/中文/目录/a.txt');
+
+    // 当 relativePath 为空（历史目标即仓库根）时，copyKind=targetPath 复制解码后的 repositoryRootUrl。
+    infoHandler = () => ({
+      ok: true,
+      xml: infoXml(encodedRoot, 42, 'dir', encodedRoot),
+    });
+    await openHistoryPanel({ source: 'handoff', payload: {
+      kind: 'dir',
+      repositoryUuid: 'uuid-1',
+      repositoryRootUrl: encodedRoot,
+      rawUrl: encodedRoot,
+      relativePath: '',
+      snapshotRevision: 42,
+    } });
+    await waitFor(() => historySessionSnapshot().hasLoadedData === true);
+    fakePanel().sendIntent({ kind: 'copyHistoryText', copyKind: 'targetPath', id: 'r41' });
+    await waitFor(() => vscodeMock.clipboard.length === 2);
+    expect(vscodeMock.clipboard[1]).toBe('https://example.com/svn/中文');
   });
 
   it('详情复制在展示前缀缩小后仍生效：按稳定 ID 从会话数据取，不被宿主丢弃', async () => {

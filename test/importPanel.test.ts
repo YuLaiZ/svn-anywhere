@@ -37,7 +37,7 @@ import {
   type OperationRecord,
   type OperationStore,
 } from '../src/core/operations';
-import { runOrThrow, type RunOptions, type RunResult } from '../src/core/svnCli';
+import { authScopeOfUrl, runOrThrow, type RunOptions, type RunResult } from '../src/core/svnCli';
 import { readSvnConfigGlobalIgnores } from '../src/core/svnConfig';
 import { resetResultEpochs, getResultEpoch, bumpResultEpoch } from '../src/host/resultEpoch';
 import { readSessionResult, resetSessionResults, writeSessionResult } from '../src/host/sessionResults';
@@ -46,6 +46,7 @@ import { resetPanelRegistry } from '../src/host/panel/host';
 import { resetOutputState } from '../src/host/output';
 import { setDraftStorage, readDraft } from '../src/host/panel/drafts';
 import { strings } from '../src/host/i18n';
+import { clearSessionCredentials, setCachedCredentials } from '../src/host/auth';
 import {
   openCheckoutPanel,
   resetCheckoutPanelController,
@@ -417,6 +418,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  clearSessionCredentials();
   rmSync(labRoot, { recursive: true, force: true });
 });
 
@@ -900,6 +902,64 @@ describe('P3 导入面板 flow', () => {
     // 成功后快照删除（storage 无 op- 文件）。
     expect(readdirSync(snapshotDir).some((name) => name.startsWith('op-'))).toBe(false);
     setImportSnapshotDir(undefined);
+  });
+
+  it('https 目标：handleImportNext 与 startImport 前 recheckImportTarget 均注入 authScope、会话凭据缓存与重试日志', async () => {
+    const httpsRepo = 'https://svn.example.com/repo';
+    const httpsParent = `${httpsRepo}/trunk`;
+    const httpsTarget = `${httpsParent}/src`;
+    const scope = authScopeOfUrl(httpsTarget);
+    expect(scope).toBeDefined();
+    setCachedCredentials(scope!, { username: 'alice', password: 'secret' });
+
+    const src = makeSourceDir('https-recheck-auth');
+    const httpsParentXml =
+      `<?xml version="1.0"?><info><entry kind="dir" path="." url="${httpsParent}">` +
+      `<commit revision="5"/><repository><root>${httpsRepo}</root><uuid>${UUID}</uuid></repository></entry></info>`;
+
+    let lsCount = 0;
+    mockRun(async (args) => {
+      if (args[0] === 'info' && args[1] === '--xml') {
+        return okRun(httpsParentXml);
+      }
+      if (args[0] === 'ls') {
+        lsCount += 1;
+        // 第 1 次为 handleImportNext（目标尚不存在）；第 2 次为 recheckImportTarget（返回存在以验证重检传参并停止后续导入）。
+        if (lsCount === 1) {
+          throw NOT_FOUND_ERR();
+        }
+        return okRun('src/\n');
+      }
+      return okRun();
+    });
+
+    const panel = await openImportPanel(src);
+    await fillToReview(panel, src, httpsTarget);
+    await armStart(panel, 'https 重检');
+    vscodeMock.confirmResult = strings.checkoutPanel.importCommitConfirmButton;
+    send(panel, { kind: 'startImport' });
+    await sleep(60);
+
+    const infoCalls = runCalls.filter(({ args }) => args[0] === 'info' && args[1] === '--xml');
+    const lsCalls = runCalls.filter(({ args }) => args[0] === 'ls');
+    expect(infoCalls.length).toBeGreaterThanOrEqual(2);
+    expect(lsCalls.length).toBeGreaterThanOrEqual(2);
+
+    // 校验 handleImportNext（第 1 组）与 recheckImportTarget（第 2 组）均带上完整会话认证配置。
+    for (const call of [infoCalls[0]!, lsCalls[0]!]) {
+      expect(call.options.authScope).toEqual(scope);
+      expect(call.options.getCachedCredentials?.(scope!)).toEqual({ username: 'alice', password: 'secret' });
+      expect(typeof call.options.onCredentialsAccepted).toBe('function');
+      expect(typeof call.options.onCredentialsRejected).toBe('function');
+    }
+    for (const call of [infoCalls[1]!, lsCalls[1]!]) {
+      expect(call.options.authScope).toEqual(scope);
+      expect(call.options.getCachedCredentials?.(scope!)).toEqual({ username: 'alice', password: 'secret' });
+      expect(typeof call.options.onCredentialsAccepted).toBe('function');
+      expect(typeof call.options.onCredentialsRejected).toBe('function');
+      expect(typeof call.options.onCredentialRetry).toBe('function');
+    }
+    expect(lastHtml(panel)).toContain(strings.checkoutPanel.stepReview);
   });
 
   it('证据三分类：目标根非 A → merged 页（记录 unknown ∧ outcome=merged）；证据不可得 → 普通 unknown', async () => {

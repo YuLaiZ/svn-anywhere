@@ -12,7 +12,7 @@ import { runStatus } from '../../core/status';
 import { authScopeOfUrl, runOrThrow, urlWithPeg, type RunOptions } from '../../core/svnCli';
 import { escapePeg, findWorkingCopy } from '../../core/workspace';
 import { workspaceContains } from '../../core/workspaceLock';
-import { credentialProvider } from '../auth';
+import { authRunOptions } from '../auth';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { decodingRunOptions, logCommand, logLine, showOutput } from '../output';
 import { openDepthPanel } from '../panel/panels/depth';
@@ -158,12 +158,9 @@ async function reviewRepositoryWrite(record: OperationRecord): Promise<boolean> 
   const options: RunOptions = {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('browse'),
+    ...authRunOptions(scope, undefined, 'browse'),
     onCredentialRetry: (args) => logCommand(svn, args, undefined, 'browse'),
   };
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-  }
   logLine('操作回扫 · 版本库 · ' + intent.repositoryRootUrl);
   const target = await readNode(svn, intent.targetUrl, options);
   let head: number;

@@ -21,10 +21,12 @@
  */
 import * as vscode from 'vscode';
 import { runBlame, type BlameLine, type BlameNotTraceableReason } from '../core/blame';
-import type { RunOptions } from '../core/svnCli';
+import { authScopeOfUrl, run, type RunOptions } from '../core/svnCli';
+import { escapePeg } from '../core/workspace';
+import { authRunOptions } from './auth';
 import { readSvnPath, readTimeoutMs } from './config';
 import { format, strings } from './i18n';
-import { decodingRunOptions, logLine } from './output';
+import { decodingRunOptions, logCommand, logLine } from './output';
 import {
   localRejectReasonLabel,
   probeLocalEditorTarget,
@@ -304,18 +306,49 @@ type BlameExecution =
   | { status: 'rejected'; reason: InlineBlameRejectReason }
   | { status: 'failed'; error: unknown };
 
+async function readLocalBlameScope(
+  svnPath: string,
+  target: LocalEditorTarget,
+  runOptions: RunOptions,
+) {
+  try {
+    const res = await run(svnPath, ['info', '--show-item', 'url', escapePeg(target.fsPath)], {
+      cwd: target.wcRoot,
+      timeoutMs: runOptions.timeoutMs,
+      ...decodingRunOptions('other'),
+    });
+    if (res.exitCode !== 0) {
+      return undefined;
+    }
+    const url = res.stdout.trim();
+    return url === '' ? undefined : authScopeOfUrl(url);
+  } catch {
+    return undefined;
+  }
+}
+
 /** 执行 blame 并归一结果；network/auth 等异常交统一错误收口。 */
 async function executeBlame(
   fullDeps: ReturnType<typeof buildDeps>,
   target: LocalEditorTarget,
 ): Promise<BlameExecution> {
   try {
+    let authOpts: RunOptions = {};
+    if (fullDeps.runOptions.getCredentials === undefined && fullDeps.runOptions.authScope === undefined) {
+      const scope = await readLocalBlameScope(fullDeps.svnPath, target, fullDeps.runOptions);
+      if (scope !== undefined) {
+        authOpts = {
+          ...authRunOptions(scope, fullDeps.runOptions.signal, 'other'),
+          onCredentialRetry: (retryArgs) => logCommand(fullDeps.svnPath, retryArgs, target.wcRoot, 'other'),
+        };
+      }
+    }
     // 传原始绝对路径：core/blame 的 buildBlameArgs 会统一补 `@` peg（含 `@`
     // 的本地路径必须尾部追加 `@`，与 diff 的原始字面路径语义相反）。
     const result = await fullDeps.blame(
       fullDeps.svnPath,
       { target: target.fsPath },
-      { cwd: target.wcRoot, ...fullDeps.runOptions },
+      { cwd: target.wcRoot, ...fullDeps.runOptions, ...authOpts },
     );
     if (result.state === 'notTraceable') {
       return { status: 'rejected', reason: notTraceableReasonToReject(result.reason) };

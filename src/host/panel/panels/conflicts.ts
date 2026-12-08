@@ -59,10 +59,11 @@ import {
   type ResolveSelection,
   type ResolveVerification,
 } from '../../../core/resolve';
-import { credentialProvider } from '../../auth';
+import { authScopeOfUrl } from '../../../core/svnCli';
+import { authRunOptions } from '../../auth';
 import { readSvnPath } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logLine, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logLine, showOutput } from '../../output';
 import { clearM4TerminalPage, putM4ScopeSession, readM4ScopeSession } from '../../sessionResults';
 import {
   claimTask,
@@ -80,7 +81,6 @@ import {
   conflictResultScopeOf,
   conflictScopeOf,
   conflictText,
-  createRemoteAuthorizer,
   createWorkingCopyContentClassifier,
   persistConflictSession,
   readRecordPropertyValues,
@@ -1216,7 +1216,17 @@ function scanRuntimeFor(
       ...runOptions,
       ...(signal !== undefined ? { signal } : {}),
     }),
-    authorizeRemote: createRemoteAuthorizer(credentialProvider()),
+    authorizeRemote: async (url, options) => {
+      const remoteScope = authScopeOfUrl(url);
+      if (!remoteScope) {
+        return undefined;
+      }
+      return {
+        ...options,
+        ...authRunOptions(remoteScope, options.signal, 'conflict'),
+        onCredentialRetry: options.onCredentialRetry ?? ((retryArgs) => logCommand(svnPath, retryArgs, undefined, 'conflict')),
+      };
+    },
     ...(onProgress !== undefined ? { onProgress } : {}),
   };
 }

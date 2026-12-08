@@ -13,13 +13,14 @@ import * as vscode from 'vscode';
 import { join, relative } from 'node:path';
 import { normalizeUpdateRevision, runUpdate, type UpdateRunResult } from '../../core/update';
 import { beginDailyWrite, executeRecordedWrite } from './dailyCommon';
+import { authScopeOfUrl, run } from '../../core/svnCli';
 import { escapePeg } from '../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
 import { createLineBuffer, decodingRunOptions, logCommand, logLine, showOutput } from '../output';
 import { resolveBatchTargetGroups, resolveWorkingCopyTarget, summarizePaths, type WcTarget } from './target';
 import { confirmModal } from '../ui/confirm';
-import { promptForCredentials } from '../auth';
+import { authRunOptions } from '../auth';
 import { openConflictTarget } from './conflicts';
 
 export async function commandUpdate(uri?: vscode.Uri, uris?: vscode.Uri[]): Promise<void> {
@@ -98,6 +99,23 @@ export async function promptUpdateRevision(): Promise<string | undefined> {
       return revision;
     }
     void vscode.window.showWarningMessage(strings.update.revisionInvalid);
+  }
+}
+
+async function readLocalNodeUrl(svnPath: string, wcRoot: string): Promise<string | undefined> {
+  try {
+    const result = await run(svnPath, ['info', '--show-item', 'url', escapePeg(wcRoot)], {
+      cwd: wcRoot,
+      timeoutMs: readTimeoutMs(),
+      ...decodingRunOptions('update'),
+    });
+    if (result.exitCode !== 0) {
+      return undefined;
+    }
+    const url = result.stdout.trim();
+    return url === '' ? undefined : url;
+  } catch {
+    return undefined;
   }
 }
 
@@ -222,6 +240,8 @@ async function executeUpdate(
 
   // 进度通知的取消按钮桥接 AbortSignal，传给 core 的 svn 执行层。
   const abort = new AbortController();
+  const nodeUrl = await readLocalNodeUrl(svnPath, wcRoot);
+  const scope = nodeUrl ? authScopeOfUrl(nodeUrl) : undefined;
   const result = await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
@@ -240,8 +260,7 @@ async function executeUpdate(
         ...decodingRunOptions('update'),
         onOutput: (chunk) => buffer.push(chunk),
         onExit: logCommand(svnPath, args, wcRoot, 'update'),
-        // 认证失败时弹窗补录并重试一次（F67）；密码只在内存。
-        getCredentials: promptForCredentials,
+        ...authRunOptions(scope, abort.signal, 'update'),
         // 重试命令回显到输出频道（logCommand 内置脱敏，密码不外泄）。
         onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, wcRoot, 'update'),
       }, options.revision);

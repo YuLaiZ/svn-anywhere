@@ -87,10 +87,13 @@ describe('P6 历史入口贡献点（M4 阶段 3）', () => {
     expect(editor.some((item) => item.command === 'svnAnywhere.showHistory')).toBe(true);
   });
 
-  it('M5 登记深度编辑和未完成操作恢复，含后续新增命令共 30 条', () => {
-    expect(pkg.contributes.commands).toHaveLength(30);
+  it('已登记深度编辑、未完成操作恢复、复制 SVN 地址与清除本次会话凭据，共 32 条', () => {
+    expect(pkg.contributes.commands).toHaveLength(32);
     expect(pkg.contributes.commands.map((entry) => entry.command)).toEqual(expect.arrayContaining([
-      'svnAnywhere.editDepth', 'svnAnywhere.recoverOperation',
+      'svnAnywhere.editDepth',
+      'svnAnywhere.recoverOperation',
+      'svnAnywhere.copyRemoteUrl',
+      'svnAnywhere.clearSessionCredentials',
     ]));
   });
 });
@@ -188,6 +191,25 @@ describe('切换、导出与凭据命令贡献点', () => {
     expect(palette.some((item) => item.command === 'svnAnywhere.testCredentials')).toBe(true);
     const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
     expect(submenu.some((item) => item.command === 'svnAnywhere.testCredentials')).toBe(false);
+  });
+
+  it('copyRemoteUrl 与 clearSessionCredentials 已登记命令、菜单、命令面板与激活事件', () => {
+    const submenu = pkg.contributes.menus?.['svnAnywhere.submenu'] ?? [];
+    const palette = pkg.contributes.menus?.commandPalette ?? [];
+
+    const copyCmd = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.copyRemoteUrl');
+    expect(copyCmd?.title).toBe(strings.command.copyRemoteUrl);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.copyRemoteUrl');
+    const copySubmenuItem = submenu.find((item) => item.command === 'svnAnywhere.copyRemoteUrl');
+    expect(copySubmenuItem?.group).toBe('1_info@3a');
+    expect(palette.some((item) => item.command === 'svnAnywhere.copyRemoteUrl')).toBe(true);
+
+    const clearCmd = pkg.contributes.commands.find((c) => c.command === 'svnAnywhere.clearSessionCredentials');
+    expect(clearCmd?.title).toBe(strings.command.clearSessionCredentials);
+    expect(pkg.activationEvents).toContain('onCommand:svnAnywhere.clearSessionCredentials');
+    const clearSubmenuItem = submenu.find((item) => item.command === 'svnAnywhere.clearSessionCredentials');
+    expect(clearSubmenuItem?.group).toBe('4_maintain@2');
+    expect(palette.some((item) => item.command === 'svnAnywhere.clearSessionCredentials')).toBe(true);
   });
 });
 

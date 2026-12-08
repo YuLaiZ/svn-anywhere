@@ -14,6 +14,7 @@ import { commandDelete } from './delete';
 import { commandDiskUsage } from './diskUsage';
 import { commandExportDirectory } from './exportDir';
 import { commandTestCredentials } from './credentials';
+import { commandClearSessionCredentials } from './clearSessionCredentials';
 import { commandRecoverOperation } from './recoverOperation';
 import { commandDepth, setDepthPanelContext } from '../panel/panels/depth';
 import { commandMergePreview, setMergePanelContext } from '../panel/panels/merge';
@@ -25,7 +26,7 @@ import { commandMove } from './move';
 import { type CommandHandler, registerCommand } from './registry';
 import { commandRelocate } from './relocate';
 import { commandSwitchWorkingCopy } from './switch';
-import { commandShowRemoteInfo } from './remoteInfo';
+import { commandCopyRemoteUrl, commandShowRemoteInfo } from './remoteInfo';
 import { commandRefreshStatus } from './refreshStatus';
 import { commandReveal } from './reveal';
 import { commandRevert } from './revert';
@@ -48,6 +49,7 @@ import type { OutputKind } from '../output';
 const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: OutputKind }> = [
   { id: 'svnAnywhere.showStatus', handler: commandShowStatus, kind: 'status' },
   { id: 'svnAnywhere.showRemoteInfo', handler: commandShowRemoteInfo, kind: 'other' },
+  { id: 'svnAnywhere.copyRemoteUrl', handler: commandCopyRemoteUrl, kind: 'other' },
   { id: 'svnAnywhere.editProperties', handler: commandEditProperties, kind: 'property' },
   { id: 'svnAnywhere.showLocks', handler: commandShowLocks, kind: 'lock' },
   { id: 'svnAnywhere.commit', handler: commandCommit, kind: 'commit' },
@@ -71,6 +73,7 @@ const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: Outpu
   { id: 'svnAnywhere.exportDirectory', handler: commandExportDirectory, kind: 'checkout' },
   { id: 'svnAnywhere.diskUsage', handler: commandDiskUsage, kind: 'disk' },
   { id: 'svnAnywhere.testCredentials', handler: commandTestCredentials, kind: 'other' },
+  { id: 'svnAnywhere.clearSessionCredentials', handler: commandClearSessionCredentials, kind: 'other' },
 ];
 
 /**

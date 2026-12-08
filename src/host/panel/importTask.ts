@@ -53,7 +53,8 @@ import {
   type BeginResult,
   type OperationRecord,
 } from '../../core/operations';
-import { runOrThrow, type AuthCredentials, type RunOptions } from '../../core/svnCli';
+import { authScopeOfUrl, runOrThrow, type AuthCredentials, type AuthScope, type RunOptions } from '../../core/svnCli';
+import { authRunOptions } from '../auth';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { strings } from '../i18n';
 import { createLineBuffer, decodingRunOptions, logCommand } from '../output';
@@ -257,7 +258,7 @@ export interface ImportTaskCallbacks {
    * 不注入，认证类失败按普通失败呈现）。回调内按 §4.3 ②「先补录、后查
    * 远端」四态判定（E200009 才带凭据重试）。
    */
-  getCredentials?: () => Promise<AuthCredentials | undefined>;
+  getCredentials?: (scope?: AuthScope, signal?: AbortSignal) => Promise<AuthCredentials | undefined>;
   /** begin 成功且记录落盘后、紧邻写命令发出前清除面板 review.parentIdentity（身份归面板持有）。 */
   onParentIdentityConsumed?: () => void;
   /** 流式进度（Adding 条目计数与当前路径）；渲染节流由面板完成。 */
@@ -555,8 +556,17 @@ async function runImportFlow(task: ImportTask, input: StartImportTaskInput, svnP
       onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, undefined, 'import'),
       ...decodingRunOptions('import'),
     };
-    const getCredentials = importCredentialProvider(svnPath, input.targetUrl, extra.callbacks);
-    if (getCredentials) {
+    const scope = authScopeOfUrl(input.targetUrl);
+    const getCredentials = importCredentialProvider(
+      svnPath,
+      input.targetUrl,
+      extra.callbacks,
+      scope,
+      task.abortController.signal,
+    );
+    if (scope) {
+      Object.assign(runOptions, authRunOptions(scope, task.abortController.signal, 'import'), { getCredentials });
+    } else if (getCredentials) {
       runOptions.getCredentials = getCredentials;
     }
     // 进程已 spawn 即视为命令已发出（§2.1 映射表）：task 与记录转 running。
@@ -633,8 +643,14 @@ async function evidenceCheckImportRoot(
   callbacks: ImportTaskCallbacks,
 ): Promise<{ kind: 'added' | 'missingRoot' | 'unavailable'; message?: string }> {
   const baseOptions: RunOptions = { timeoutMs: 0, ...decodingRunOptions('import') };
-  if (schemeAcceptsCredentials(targetUrl) && callbacks.getCredentials) {
-    baseOptions.getCredentials = callbacks.getCredentials;
+  const scope = authScopeOfUrl(targetUrl);
+  const evidencePrompt = callbacks.getCredentials;
+  if (scope) {
+    Object.assign(baseOptions, authRunOptions(scope, undefined, 'import'), {
+      getCredentials: evidencePrompt ? (requested?: AuthScope) => evidencePrompt(requested ?? scope) : undefined,
+    });
+  } else if (schemeAcceptsCredentials(targetUrl) && evidencePrompt) {
+    baseOptions.getCredentials = evidencePrompt;
   }
   let relativeUrl: string;
   try {
@@ -867,15 +883,17 @@ function importCredentialProvider(
   svnPath: string,
   targetUrl: string,
   callbacks: ImportTaskCallbacks,
-): (() => Promise<AuthCredentials | undefined>) | undefined {
+  defaultScope?: AuthScope,
+  signal?: AbortSignal,
+): ((scope?: AuthScope) => Promise<AuthCredentials | undefined>) | undefined {
   if (!schemeAcceptsCredentials(targetUrl) || !callbacks.getCredentials) {
     return undefined;
   }
   const prompt = callbacks.getCredentials;
-  return async () => {
+  return async (requested?: AuthScope) => {
     lastLsProbe = undefined;
     // 先补录：认证失败发生在传输前、事务未建立，可证明本次未提交。
-    const credentials = await prompt();
+    const credentials = await prompt(requested ?? defaultScope, signal);
     if (!credentials) {
       return undefined;
     }
@@ -966,8 +984,14 @@ export async function verifyImportTask(input: VerifyImportTaskInput): Promise<Im
       }
     }
     const runOptions: RunOptions = { timeoutMs: 0, ...decodingRunOptions('import') };
-    if (schemeAcceptsCredentials(intent.targetUrl) && input.callbacks?.getCredentials) {
-      runOptions.getCredentials = input.callbacks.getCredentials;
+    const verifyScope = authScopeOfUrl(intent.targetUrl);
+    const verifyPrompt = input.callbacks?.getCredentials;
+    if (verifyScope) {
+      Object.assign(runOptions, authRunOptions(verifyScope, undefined, 'import'), {
+        getCredentials: verifyPrompt ? (requested?: AuthScope) => verifyPrompt(requested ?? verifyScope) : undefined,
+      });
+    } else if (schemeAcceptsCredentials(intent.targetUrl) && verifyPrompt) {
+      runOptions.getCredentials = verifyPrompt;
     }
     const outcome: ImportVerifyOutcome = await verifyImportOutcome(
       svnPath,

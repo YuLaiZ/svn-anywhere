@@ -16,7 +16,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { SvnError, extractSvnErrorCodes, isAuthFailure } from './errors';
 import { readNodeIdentity } from './nodeIdentity';
 import { runStatus, type StatusResult } from './status';
-import { runOrThrow, type RunOptions } from './svnCli';
+import { runOrThrow, stripCredentialOptions, type RunOptions } from './svnCli';
 import { escapePeg } from './workspace';
 
 /** 检出支持的 URL 协议（svn+ssh 允许但不适用凭据补录）。 */
@@ -371,7 +371,7 @@ export async function checkRemote(
   args.push('--', escapeUrlPeg(url));
   const effectiveOptions: RunOptions = schemeAcceptsCredentials(url)
     ? runOptions
-    : { ...runOptions, getCredentials: undefined };
+    : stripCredentialOptions(runOptions);
   try {
     const result = await runOrThrow(svnPath, args, effectiveOptions);
     const entry = parseInfoXml(result.stdout);

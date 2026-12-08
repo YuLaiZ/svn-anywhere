@@ -42,9 +42,10 @@ import {
   readRemoteDirectoryNames,
   readRemoteNode,
 } from '../../../core/remoteBrowse';
+import { displayDecoded } from '../../../core/remoteInfo';
 import { authScopeOfUrl, runOrThrow, type AuthScope, type RunOptions, type RunResult } from '../../../core/svnCli';
 import { repoLockKey } from '../../../core/workspaceLock';
-import { credentialProvider } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { readAllowEmptyCommitMessage, readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logLine } from '../../output';
@@ -509,16 +510,12 @@ function cancelAllInflight(): void {
 function browseRunOptions(url: string): RunOptions {
   const svnPath = readSvnPath();
   const scope: AuthScope | undefined = authScopeOfUrl(url);
-  const options: RunOptions = {
+  return {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('browse'),
+    ...authRunOptions(scope, undefined, 'browse'),
     onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'browse'),
   };
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-  }
-  return options;
 }
 
 /* ------------------------- 打开面板 ------------------------- */
@@ -921,9 +918,20 @@ async function copyNodeUrl(captured: CapturedSession, key: string): Promise<void
   if (node === undefined) {
     return;
   }
-  await vscode.env.clipboard.writeText(node.ref.rawUrl);
-  handle?.toast('info', format(browseText('copyUrlDone'), { url: node.ref.rawUrl }));
-  logLine(format(browseText('urlCopiedLog'), { url: node.ref.rawUrl }), 'browse');
+  const decodedUrl = displayDecoded(node.ref.rawUrl);
+  try {
+    await vscode.env.clipboard.writeText(decodedUrl);
+    if (isSessionCurrent(captured)) {
+      handle?.toast('info', format(browseText('copyUrlDone'), { url: decodedUrl }));
+    }
+    logLine(format(browseText('urlCopiedLog'), { url: decodedUrl }), 'browse');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    logLine(format(strings.remoteInfo.copyFailed, { message }), 'browse');
+    if (isSessionCurrent(captured)) {
+      handle?.toast('error', format(strings.remoteInfo.copyFailed, { message }));
+    }
+  }
 }
 
 async function openNode(captured: CapturedSession, key: string): Promise<void> {
@@ -1585,14 +1593,13 @@ async function dispatchRepoWrite(
       leaseOperationId: dispatch.operationId,
       timeoutMs: readTimeoutMs(),
       ...decodingRunOptions('browse'),
+      ...authRunOptions(scope, undefined, 'browse'),
       // 实际使用的 svnmucc 路径随命令回显写入浏览频道；说明只在文件里。
       onExit: logCommand(dispatch.svnmuccPath, args, undefined, 'browse'),
+      ...(scope !== undefined
+        ? { onCredentialRetry: (retryArgs) => logCommand(dispatch.svnmuccPath, retryArgs, undefined, 'browse') }
+        : {}),
     };
-    if (scope !== undefined) {
-      runOptions.authScope = scope;
-      runOptions.getCredentials = credentialProvider(scope);
-      runOptions.onCredentialRetry = (retryArgs) => logCommand(dispatch.svnmuccPath, retryArgs, undefined, 'browse');
-    }
     let revisionFromReceipt: number | undefined;
     handedToSettlement = true;
     const result = await executeReviewedWrite<RunResult>(dispatch.operationId, {

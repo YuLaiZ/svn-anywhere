@@ -35,10 +35,12 @@ import {
 import { readNodeIdentity, type NodeIdentity } from '../../../core/nodeIdentity';
 import { SvnError } from '../../../core/errors';
 import { getOperationRegistry, runWithRunningKey, type OperationRecord } from '../../../core/operations';
+import { authScopeOfUrl, run } from '../../../core/svnCli';
+import { escapePeg } from '../../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../../output';
-import { promptForCredentials } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import { resolveWorkingCopyTarget } from '../../commands/target';
 import { createPanel, type PanelHandle } from '../host';
@@ -765,9 +767,10 @@ async function submitIgnore(sessionId: string): Promise<void> {
     const registered = await registry.markPhase(operationId, 'committing', { tempWcPath: tempDir });
     if (!registered.ok) throw new Error('无法登记提交临时目录');
     const tempWc = join(tempDir, 'wc');
+    const ignoreScope = authScopeOfUrl(identity.url);
     await checkoutDepthEmpty(svnPath, identity.url, identity.revision, tempWc, {
       ...runOptions(s.wcRoot),
-      getCredentials: promptForCredentials,
+      ...authRunOptions(ignoreScope, undefined, 'commit'),
       onCredentialRetry: (args) => logCommand(svnPath, args, s.wcRoot, 'commit'),
     });
     const pending: PropertySnapshot = { rules: [...s.savedRules], exists: s.savedPropertyExists };
@@ -777,7 +780,7 @@ async function submitIgnore(sessionId: string): Promise<void> {
     writeFileSync(messageFile, strings.ignorePanel.commitMessage, 'utf8');
     const revision = await commitTempIgnore(svnPath, tempWc, messageFile, {
       ...runOptions(tempWc),
-      getCredentials: promptForCredentials,
+      ...authRunOptions(ignoreScope, undefined, 'commit'),
       onCredentialRetry: (args) => logCommand(svnPath, args, s.wcRoot, 'commit'),
     });
     // 成功 revision 先落盘（与面板是否存活无关），再考虑协调：
@@ -915,13 +918,25 @@ async function runCoordinationUpdate(
   const registry = getOperationRegistry();
   const acquired = await registry.withRecoveryLease(operationId, async () => {
     const svnPath = readSvnPath();
+    let scopeUrl = s.identity?.url;
+    if (!scopeUrl) {
+      try {
+        const res = await run(svnPath, ['info', '--show-item', 'url', escapePeg(s.dirArg)], runOptions(s.wcRoot));
+        if (res.exitCode === 0) {
+          scopeUrl = res.stdout.trim() || undefined;
+        }
+      } catch {
+        scopeUrl = undefined;
+      }
+    }
+    const ignoreScope = scopeUrl ? authScopeOfUrl(scopeUrl) : undefined;
     // 协调 update 实际是写命令：命令执行期临时登记运行键（协调态相位本身
     // 不判 busy，只是 update 实际运行的窗口 hasRunning 命中——P4 扫描不与
     // 其并发读 wc.db）；命令结束（成功/失败）即清除。
     await runWithRunningKey(s.wcRoot, () =>
       coordinateUpdate(svnPath, s.dirArg, {
         ...runOptions(s.wcRoot),
-        getCredentials: promptForCredentials,
+        ...authRunOptions(ignoreScope, undefined, 'commit'),
         onCredentialRetry: (args) => logCommand(svnPath, args, s.wcRoot, 'commit'),
       }),
     );
@@ -1049,9 +1064,10 @@ async function resolveUnknown(sessionId: string): Promise<void> {
         return;
       }
       s.identity = identity;
+      const ignoreScope = authScopeOfUrl(identity.url);
       const head = await readRemoteIgnoreSnapshot(svnPath, identity.url, {
         ...runOptions(s.wcRoot),
-        getCredentials: promptForCredentials,
+        ...authRunOptions(ignoreScope, undefined, 'commit'),
         onCredentialRetry: (args) => logCommand(svnPath, args, s.wcRoot, 'commit'),
       });
       if (handle && handle.sessionId !== sessionId) {
@@ -1059,7 +1075,11 @@ async function resolveUnknown(sessionId: string): Promise<void> {
       }
       if (snapshotEqual(head, pending)) {
         // 已提交：以远端该节点最后变更 revision 关联本次操作，仅协调不重提。
-        const { lastChangedRevision } = await readRemoteNodeRevisions(svnPath, identity.url, runOptions(s.wcRoot));
+        const { lastChangedRevision } = await readRemoteNodeRevisions(svnPath, identity.url, {
+          ...runOptions(s.wcRoot),
+          ...authRunOptions(ignoreScope, undefined, 'commit'),
+          onCredentialRetry: (args) => logCommand(svnPath, args, s.wcRoot, 'commit'),
+        });
         await registry.markPhase(restriction.operationId, 'committed-pending-coordination', {
           knownRevisions: [lastChangedRevision],
         });

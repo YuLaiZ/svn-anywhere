@@ -38,6 +38,7 @@ import { injectViewMessage, inspectPanel, panelIds } from './host/panel/host';
 import { disposeRemoteContent, initializeRemoteContent } from './host/readonlyContent';
 import { disposeDiffView } from './host/diffView';
 import { disableInlineBlame, isInlineBlameEnabled } from './host/inlineBlame';
+import { clearSessionCredentials } from './host/auth';
 import { disableQuickDiff, getLastQuickDiffRefresh, isQuickDiffEnabled, type QuickDiffLastRefresh } from './host/quickDiff';
 import { readSessionResult } from './host/sessionResults';
 import { format, strings } from './host/i18n';
@@ -178,6 +179,7 @@ async function probeWorkspace(svnPath: string): Promise<void> {
 
 export function deactivate(): void {
   killAllActive();
+  clearSessionCredentials();
   // 编辑器装饰与快照只读 provider 的内存内容随停用释放（关闭释放模式的
   // 停用兜底；P5 远端内容的临时资源由 disposeRemoteContent 清理）。
   disableQuickDiff();

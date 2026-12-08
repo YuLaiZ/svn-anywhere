@@ -26,7 +26,7 @@ import { buildCommitArgs, COMMIT_BATCH_SIZE, parseCommitOutput } from '../../../
 import { buildDeleteArgs, buildRevertArgs, listVersionedSubtree } from '../../../core/dailyOps';
 import { runStatus } from '../../../core/status';
 import { remoteChangedEntries, runRemoteStatus, type RemoteStatusResult } from '../../../core/remoteStatus';
-import { runOrThrow, type RunOptions } from '../../../core/svnCli';
+import { authScopeOfUrl, run, runOrThrow, type AuthScope, type RunOptions } from '../../../core/svnCli';
 import { SvnError } from '../../../core/errors';
 import { escapePeg } from '../../../core/workspace';
 import { getOperationRegistry, kindOf, type OperationKind, type OperationRegistry } from '../../../core/operations';
@@ -38,7 +38,7 @@ import {
 } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../../output';
-import { promptForCredentials } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import {
   resolveBatchTargetGroups,
@@ -262,6 +262,7 @@ function onPanelDispose(): void {
   handle = undefined;
   session = undefined;
   activeOperationId = undefined;
+  currentSessionAuthScope = undefined;
 }
 
 /* ------------------------------ 会话读取 ------------------------------ */
@@ -365,9 +366,13 @@ async function loadSession(
     if (isStale()) {
       return;
     }
+    await resolveCommitAuthScope(sessionId, svnPath, target.wcRoot, options.initial);
+    if (isStale()) {
+      return;
+    }
     let remote: RemoteStatusResult | undefined;
     if (session.remoteIncluded) {
-      remote = await runRemoteStatusWithAuth(svnPath, targetArgs, target);
+      remote = await runRemoteStatusWithAuth(sessionId, svnPath, targetArgs, target);
       if (isStale()) {
         return;
       }
@@ -432,14 +437,49 @@ function foreignNoticeOf(kind: OperationKind): string {
   return format(strings.panel.operationHeldBusy, { phase: kind });
 }
 
+let currentSessionAuthScope: { sessionId: string; wcRoot: string; scope: AuthScope | undefined } | undefined;
+
+async function resolveCommitAuthScope(
+  sessionId: string,
+  svnPath: string,
+  wcRoot: string,
+  forceRefresh = false,
+): Promise<AuthScope | undefined> {
+  if (
+    !forceRefresh &&
+    currentSessionAuthScope?.sessionId === sessionId &&
+    currentSessionAuthScope.wcRoot === wcRoot
+  ) {
+    return currentSessionAuthScope.scope;
+  }
+  try {
+    const result = await run(svnPath, ['info', '--show-item', 'url', escapePeg(wcRoot)], runOptions(wcRoot));
+    if (result.exitCode === 0) {
+      const url = result.stdout.trim();
+      const scope = url === '' ? undefined : authScopeOfUrl(url);
+      currentSessionAuthScope = { sessionId, wcRoot, scope };
+      return scope;
+    }
+    // 临时锁冲突（E155004）不写入缓存，允许后续操作重读；其余明确非零退出在当前会话内缓存 undefined 避免重复派发。
+    if (!result.stderr.includes('E155004')) {
+      currentSessionAuthScope = { sessionId, wcRoot, scope: undefined };
+    }
+  } catch {
+    // 进程级失败（超时/取消/启动失败）不缓存，避免永久失去 authScope。
+  }
+  return undefined;
+}
+
 async function runRemoteStatusWithAuth(
+  sessionId: string,
   svnPath: string,
   targetArgs: string[],
   target: WcTargetGroup,
 ): Promise<RemoteStatusResult> {
+  const scope = await resolveCommitAuthScope(sessionId, svnPath, target.wcRoot);
   return runRemoteStatus(svnPath, targetArgs, {
     ...runOptions(target.wcRoot),
-    getCredentials: promptForCredentials,
+    ...authRunOptions(scope, undefined, 'commit'),
     onExit: logCommand(svnPath, ['status', '-u', '--non-interactive', '--xml', ...targetArgs], target.wcRoot, 'commit'),
     onCredentialRetry: (args) => logCommand(svnPath, args, target.wcRoot, 'commit'),
   });
@@ -581,6 +621,7 @@ async function onIntent(intent: Intent, context: { sessionId: string; busy: bool
   }
   switch (intent.kind) {
     case 'refresh':
+      currentSessionAuthScope = undefined;
       await loadSession(context.sessionId, targetOf(session), { initial: false });
       return;
     case 'setFilter': {
@@ -760,6 +801,7 @@ async function onIntent(intent: Intent, context: { sessionId: string; busy: bool
         return;
       }
       if (intent.kind === 'bannerAction' && intent.actionId === 'refresh') {
+        currentSessionAuthScope = undefined;
         await loadSession(context.sessionId, targetOf(session), { initial: false });
         return;
       }
@@ -1243,15 +1285,14 @@ async function performCommit(sessionId: string): Promise<void> {
     }
     operationId = begin.operationId;
     activeOperationId = operationId;
+    const commitScope = await resolveCommitAuthScope(sessionId, svnPath, s.wcRoot);
 
-    // missing → svn delete --force（确认已涵盖在范围确认中）。
+    // missing → svn delete --force（纯本地工作副本登记删除，确认已涵盖在范围确认中）。
     for (const meta of selected.filter((item) => item.wcStatus === 'missing')) {
       const args = ['delete', '--force', '--', escapePeg(meta.path)];
       await runOrThrow(svnPath, args, {
         ...runOptions(s.wcRoot),
-        getCredentials: promptForCredentials,
         onExit: logCommand(svnPath, args, s.wcRoot, 'commit'),
-        onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, s.wcRoot, 'commit'),
       });
       s.missingPrepared.push(meta.path);
     }
@@ -1309,7 +1350,7 @@ async function performCommit(sessionId: string): Promise<void> {
         try {
           const result = await runOrThrow(svnPath, args, {
             ...runOptions(s.wcRoot),
-            getCredentials: promptForCredentials,
+            ...authRunOptions(commitScope, undefined, 'commit'),
             onExit: logCommand(svnPath, args, s.wcRoot, 'commit'),
             onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, s.wcRoot, 'commit'),
           });
@@ -1336,7 +1377,7 @@ async function performCommit(sessionId: string): Promise<void> {
             try {
               const result = await runOrThrow(svnPath, retryArgs, {
                 ...runOptions(s.wcRoot),
-                getCredentials: promptForCredentials,
+                ...authRunOptions(commitScope, undefined, 'commit'),
                 onExit: logCommand(svnPath, retryArgs, s.wcRoot, 'commit'),
                 onCredentialRetry: (retryArgs2) => logCommand(svnPath, retryArgs2, s.wcRoot, 'commit'),
               });
@@ -1547,7 +1588,7 @@ async function remoteCheckBeforeCommitPanel(
     return 'cancelled';
   }
   const targetArgs = session.targetArgs;
-  const remote = await runRemoteStatusWithAuth(svnPath, targetArgs, target);
+  const remote = await runRemoteStatusWithAuth(session.sessionId, svnPath, targetArgs, target);
   const remoteChanges = remoteChangedEntries(remote);
   commitBaseAgainst = remote.against;
   logLine(
@@ -1676,7 +1717,7 @@ async function resolveUnknown(sessionId: string): Promise<void> {
     let remoteChangedOnExplicit = false;
     let remoteReachable = false;
     try {
-      const remote = await runRemoteStatusWithAuth(svnPath, session.targetArgs, target);
+      const remote = await runRemoteStatusWithAuth(sessionId, svnPath, session.targetArgs, target);
       remoteReachable = true;
       const changedPaths = new Set(remoteChangedEntries(remote).map((entry) => entry.path));
       remoteChangedOnExplicit = explicit.some((path) => changedPaths.has(path));

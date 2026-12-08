@@ -26,7 +26,8 @@ import {
   type OperationRecord,
   type OperationStore,
 } from '../src/core/operations';
-import { runOrThrow, type AuthCredentials, type RunOptions, type RunResult } from '../src/core/svnCli';
+import { authScopeOfUrl, runOrThrow, type AuthCredentials, type RunOptions, type RunResult } from '../src/core/svnCli';
+import { clearSessionCredentials, hasCachedCredentials, setCachedCredentials } from '../src/host/auth';
 import { runStatus } from '../src/core/status';
 import {
   clearDraft,
@@ -648,6 +649,45 @@ describe('执行期认证（scheme 分支与半成品边界）', () => {
     }
     expect(outcome.result.kind).toBe('failed');
     expect(prompt).not.toHaveBeenCalled();
+  });
+
+  it('预注入会话缓存失效：先清缓存，自愈弹窗前仍受半成品目录守卫约束', async () => {
+    const url = 'http://svn.example.com/repo/trunk';
+    const scope = authScopeOfUrl(url)!;
+    const staleCreds = { username: 'alice', password: 'stale-password' };
+    setCachedCredentials(scope, staleCreds);
+    const prompt = vi.fn(async (): Promise<AuthCredentials> => ({ username: 'alice', password: 'new-password' }));
+    const target = join(labRoot, 'target');
+
+    mockRun(async (args, options) => {
+      if (args[0] === 'checkout') {
+        expect(options.authScope).toEqual(scope);
+        expect(options.getCachedCredentials?.(scope)).toEqual(staleCreds);
+        // 模拟预注入阶段已向磁盘写出半成品，随后因凭据失效触发自愈流程。
+        mkdirSync(target, { recursive: true });
+        writeFileSync(join(target, 'half.txt'), 'partial');
+        options.onCredentialsRejected?.(scope, staleCreds);
+        expect(hasCachedCredentials(scope)).toBe(false);
+        const cred = await options.getCredentials?.(scope);
+        expect(cred).toBeUndefined();
+        throw authError(args);
+      }
+      throw new Error(`未预期的命令: ${args.join(' ')}`);
+    });
+
+    try {
+      const outcome = await startCheckoutTask(baseInput({ url, callbacks: { getCredentials: prompt } })).done;
+      expect(outcome.outcome).toBe('finished');
+      if (outcome.outcome !== 'finished') {
+        return;
+      }
+      expect(outcome.result.kind).toBe('failed');
+      // 预注入失效清缓存后，半成品守卫直接拦截，不弹补录框。
+      expect(prompt).not.toHaveBeenCalled();
+      expect(hasCachedCredentials(scope)).toBe(false);
+    } finally {
+      clearSessionCredentials();
+    }
   });
 });
 

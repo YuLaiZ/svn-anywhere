@@ -39,7 +39,7 @@ import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, showOutput } from '../../output';
-import { credentialProvider } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import { createPanel, type PanelHandle } from '../host';
 import { createLocksPanelGates } from '../gates';
@@ -113,20 +113,16 @@ export function resetLockPanelForTest(): void {
 function runOptions(cwd: string, fileUrl?: string, command?: { svnPath: string; args: string[] }): RunOptions {
   const svnPath = readSvnPath();
   const scope = fileUrl !== undefined ? authScopeOfUrl(fileUrl) : undefined;
-  const options: RunOptions = {
+  return {
     cwd,
     timeoutMs: readTimeoutMs(),
     onExit: command
       ? logCommand(command.svnPath, command.args, cwd, 'lock')
       : (code: number) => logExitCode(code, 'lock'),
     ...decodingRunOptions('lock'),
+    ...authRunOptions(scope, undefined, 'lock'),
+    ...(scope !== undefined ? { onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'lock') } : {}),
   };
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-    options.onCredentialRetry = (args) => logCommand(svnPath, args, undefined, 'lock');
-  }
-  return options;
 }
 
 function pushRender(): void {

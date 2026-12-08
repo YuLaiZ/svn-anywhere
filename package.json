@@ -27,6 +27,7 @@
     "onCommand:svnAnywhere.move",
     "onCommand:svnAnywhere.revealInFinder",
     "onCommand:svnAnywhere.showRemoteInfo",
+    "onCommand:svnAnywhere.copyRemoteUrl",
     "onCommand:svnAnywhere.browseRepository",
     "onCommand:svnAnywhere.showHistory",
     "onCommand:svnAnywhere.scanConflicts",
@@ -39,6 +40,7 @@
     "onCommand:svnAnywhere.mergePreview",
     "onCommand:svnAnywhere.exportDirectory",
     "onCommand:svnAnywhere.testCredentials",
+    "onCommand:svnAnywhere.clearSessionCredentials",
     "onCommand:svnAnywhere.editProperties",
     "onCommand:svnAnywhere.showLocks"
   ],
@@ -131,6 +133,11 @@
         "category": "SVN Anywhere"
       },
       {
+        "command": "svnAnywhere.copyRemoteUrl",
+        "title": "复制 SVN 地址",
+        "category": "SVN Anywhere"
+      },
+      {
         "command": "svnAnywhere.browseRepository",
         "title": "浏览仓库",
         "category": "SVN Anywhere"
@@ -191,6 +198,11 @@
         "category": "SVN Anywhere"
       },
       {
+        "command": "svnAnywhere.clearSessionCredentials",
+        "title": "清除本次会话凭据",
+        "category": "SVN Anywhere"
+      },
+      {
         "command": "svnAnywhere.editProperties",
         "title": "编辑属性",
         "category": "SVN Anywhere"
@@ -238,6 +250,10 @@
         {
           "command": "svnAnywhere.showRemoteInfo",
           "group": "1_info@3"
+        },
+        {
+          "command": "svnAnywhere.copyRemoteUrl",
+          "group": "1_info@3a"
         },
         {
           "command": "svnAnywhere.browseRepository",
@@ -338,6 +354,10 @@
         {
           "command": "svnAnywhere.diskUsage",
           "group": "4_maintain@1"
+        },
+        {
+          "command": "svnAnywhere.clearSessionCredentials",
+          "group": "4_maintain@2"
         }
       ],
       "commandPalette": [
@@ -384,6 +404,9 @@
           "command": "svnAnywhere.showRemoteInfo"
         },
         {
+          "command": "svnAnywhere.copyRemoteUrl"
+        },
+        {
           "command": "svnAnywhere.browseRepository"
         },
         {
@@ -418,6 +441,9 @@
         },
         {
           "command": "svnAnywhere.testCredentials"
+        },
+        {
+          "command": "svnAnywhere.clearSessionCredentials"
         },
         {
           "command": "svnAnywhere.editProperties"

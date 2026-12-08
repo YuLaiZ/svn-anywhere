@@ -1,39 +1,42 @@
 /**
- * 「远端信息」命令：对右键或回退解析出的本地路径读取 svn info，
- * QuickPick 展示节点 URL、仓库根 URL、仓库 UUID 与 ^/ 相对路径，
- * 选中含 URL/路径的条目即把原始值（不二次解码）复制到剪贴板。
+ * 「远端信息」与「复制 SVN 地址」命令：
+ * - 「远端信息」对右键或回退解析出的本地路径读取 svn info，QuickPick 展示
+ *   节点 URL、仓库根 URL、仓库 UUID 与 ^/ 相对路径；主选择复制解码后的可读
+ *   文本，并在末尾提供次要项用于复制原始编码 URL（%XX）；
+ * - 「复制 SVN 地址」直接读取本地节点 URL（纯元数据查询、零网络耗时），
+ *   经 displayDecoded() 解码后写入剪贴板。
  *
  * 目标语义：右键的文件/目录就是信息目标，不向上借父目录或副本根的
  * URL 误报成功（副本内未纳管按「未版本控制」提示）；路径来源回退为
  * 右键 uri → 活动编辑器（仅 file scheme）→ 文件选择框，取消静默。
  *
- * 认证补录按副本 URL 的 scheme 分支（网络命令统一纪律）：http/https/svn
- * 副本的 info 注入凭据补录重试；svn+ssh/file 不注入——其认证类失败文本
- * 可能被误识别，一律按普通失败呈现，不弹 HTTP 凭据框。先读节点 URL
- * （本地元数据查询，不访问网络）确定 scheme，再按结果决定注入。
+ * 认证补录按副本 URL 的 authScope 分支（网络命令统一纪律）：http/https/svn
+ * 副本的 info 注入 authRunOptions（含会话内存凭据缓存与单飞补录）；
+ * svn+ssh/file 无 scope 不注入——认证类失败按普通失败呈现，不弹凭据框。
  */
 import * as vscode from 'vscode';
 import { SvnError } from '../../core/errors';
 import {
   classifyInfoError,
-  isCredentialScheme,
+  displayDecoded,
   readNodeUrl,
   readRemoteInfo,
   type RemoteInfoKind,
   type RemoteInfoReadResult,
 } from '../../core/remoteInfo';
+import { authScopeOfUrl } from '../../core/svnCli';
 import { escapePeg } from '../../core/workspace';
-import { promptForCredentials } from '../auth';
+import { authRunOptions } from '../auth';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
 import { decodingRunOptions, logCommand, logLine } from '../output';
 import { pickTargetFsPath } from './target';
 import { showCommandError } from './registry';
 
-/** QuickPick 条目：可复制条目携带原始值；纯展示与不可用条目不带。 */
+/** QuickPick 条目：可复制条目携带待复制文本；纯展示与不可用条目不带。 */
 interface RemoteInfoPickItem extends vscode.QuickPickItem {
-  /** 选中后复制到剪贴板的原始值（编码形态原样）。 */
-  copyRaw?: string;
+  /** 选中后复制到剪贴板的值（默认条目为解码可读文本，次要项为原始编码 URL）。 */
+  copyValue?: string;
   /** 字段缺失的条目：选中后提示原因，不提供复制动作。 */
   unavailable?: RemoteInfoKind;
 }
@@ -69,16 +72,16 @@ export async function commandShowRemoteInfo(uri?: vscode.Uri): Promise<void> {
     return;
   }
 
-  // 第二步：按 scheme 分支决定是否注入凭据补录，再完整读取信息。
+  // 第二步：按 authScope 分支决定是否注入凭据缓存与补录，再完整读取信息。
   const infoArgs = ['info', '--', escapePeg(fsPath)];
-  const credentialRun = isCredentialScheme(nodeUrl);
+  const scope = authScopeOfUrl(nodeUrl);
   let result: RemoteInfoReadResult;
   try {
     result = await readRemoteInfo(svnPath, fsPath, {
       ...runOptions,
-      ...(credentialRun
+      ...(scope !== undefined
         ? {
-            getCredentials: promptForCredentials,
+            ...authRunOptions(scope, undefined, 'other'),
             // 重试命令回显到输出频道（logCommand 内置脱敏，密码不外泄）。
             onCredentialRetry: (retryArgs: string[]) => logCommand(svnPath, retryArgs, undefined, 'other'),
           }
@@ -98,7 +101,7 @@ export async function commandShowRemoteInfo(uri?: vscode.Uri): Promise<void> {
     placeHolder: strings.remoteInfo.pickPlaceholder,
     matchOnDetail: true,
   });
-  if (!picked || picked.copyRaw === undefined) {
+  if (!picked || picked.copyValue === undefined) {
     // 取消、本地路径纯展示条目：不动作。
     if (picked?.unavailable !== undefined) {
       void vscode.window.showInformationMessage(
@@ -108,26 +111,62 @@ export async function commandShowRemoteInfo(uri?: vscode.Uri): Promise<void> {
     return;
   }
 
-  const raw = picked.copyRaw;
+  await copyTextWithFallback(
+    picked.copyValue,
+    format(strings.remoteInfo.copied, { value: picked.copyValue }),
+  );
+}
+
+/**
+ * 一键「复制 SVN 地址」：纯本地读取节点的 SVN URL（零网络耗时），
+ * 经 displayDecoded() 解码为可读地址后直接写入剪贴板。
+ */
+export async function commandCopyRemoteUrl(uri?: vscode.Uri): Promise<void> {
+  const fsPath = await pickTargetFsPath(uri);
+  if (!fsPath) {
+    return;
+  }
+
+  const svnPath = readSvnPath();
+  const runOptions = { timeoutMs: readTimeoutMs(), ...decodingRunOptions('other') };
+  const urlArgs = ['info', '--show-item', 'url', escapePeg(fsPath)];
+
+  let nodeUrl: string;
   try {
-    await vscode.env.clipboard.writeText(raw);
-    // 回显与剪贴板内容一致：都是原始 URI 原样。
-    void vscode.window.showInformationMessage(format(strings.remoteInfo.copied, { value: raw }));
+    nodeUrl = await readNodeUrl(svnPath, fsPath, {
+      ...runOptions,
+      onExit: logCommand(svnPath, urlArgs, undefined, 'other'),
+    });
   } catch (err) {
-    // 复制失败不显示成功：明确提示失败，并重开以原始值为初值的输入框
-    // 供手动选择复制（不只提示「建议手动复制」却无处可选）。
+    presentReadFailure(err);
+    return;
+  }
+
+  const decoded = displayDecoded(nodeUrl);
+  await copyTextWithFallback(
+    decoded,
+    format(strings.remoteInfo.copiedUrl, { value: decoded }),
+  );
+}
+
+/** 写入剪贴板并在成功时提示；失败时记录日志、弹警告并弹出预填输入框供手动复制。 */
+async function copyTextWithFallback(value: string, successMessage: string): Promise<void> {
+  try {
+    await vscode.env.clipboard.writeText(value);
+    void vscode.window.showInformationMessage(successMessage);
+  } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logLine(format(strings.remoteInfo.copyFailed, { message }), 'other');
     void vscode.window.showWarningMessage(format(strings.remoteInfo.copyFailed, { message }));
     await vscode.window.showInputBox({
       prompt: strings.remoteInfo.copyManualPrompt,
-      value: raw,
+      value,
       ignoreFocusOut: true,
     });
   }
 }
 
-/** 组装 QuickPick 条目：本地路径纯展示 + 四类信息项（可用/不可用）。 */
+/** 组装 QuickPick 条目：本地路径纯展示 + 四类信息项（默认复制解码文本）+ 原始编码次要项。 */
 function buildPickItems(fsPath: string, result: Extract<RemoteInfoReadResult, { ok: true }>): RemoteInfoPickItem[] {
   const items: RemoteInfoPickItem[] = [
     { label: strings.remoteInfo.labelLocalPath, detail: fsPath },
@@ -143,7 +182,7 @@ function buildPickItems(fsPath: string, result: Extract<RemoteInfoReadResult, { 
         ...(kind === 'relativePath' && entry.needsPegHint
           ? { description: strings.remoteInfo.pegHint }
           : {}),
-        copyRaw: entry.raw,
+        copyValue: entry.display,
       });
     } else {
       items.push({
@@ -152,6 +191,15 @@ function buildPickItems(fsPath: string, result: Extract<RemoteInfoReadResult, { 
         unavailable: kind,
       });
     }
+  }
+  const nodeUrlEntry = result.entries.find((item) => item.kind === 'nodeUrl');
+  if (nodeUrlEntry && nodeUrlEntry.raw !== nodeUrlEntry.display) {
+    items.push({
+      label: strings.remoteInfo.labelNodeUrlRaw,
+      detail: nodeUrlEntry.raw,
+      description: strings.remoteInfo.rawUrlHint,
+      copyValue: nodeUrlEntry.raw,
+    });
   }
   return items;
 }

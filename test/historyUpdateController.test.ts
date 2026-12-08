@@ -116,9 +116,16 @@ vi.mock('vscode', () => ({
   ProgressLocation: { Notification: 15 },
 }));
 
-vi.mock('../src/host/auth', () => ({
-  credentialProvider: () => vi.fn(),
-}));
+vi.mock('../src/host/auth', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/host/auth')>();
+  return {
+    ...actual,
+    credentialProvider: () => vi.fn(),
+    authRunOptions: (scope?: Parameters<typeof actual.authRunOptions>[0]) => (
+      scope ? { authScope: scope, getCredentials: vi.fn() } : {}
+    ),
+  };
+});
 
 // P7 交接只验证「传参契约」；P7 面板自身的扫描/展示由 conflictPanel.test.ts 覆盖。
 vi.mock('../src/host/commands/conflicts', async (importOriginal) => {

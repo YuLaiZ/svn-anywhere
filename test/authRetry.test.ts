@@ -12,6 +12,7 @@ import {
   type RunOptions,
   type RunResult,
 } from '../src/core/svnCli';
+import { runToFileWithAuthRetryWithRunner } from '../src/core/remoteContent';
 import { SvnError } from '../src/core/errors';
 
 const vscodeMock = vi.hoisted(() => ({
@@ -413,5 +414,394 @@ describe('promptForCredentials（F67/F68）', () => {
     const result = await promptForCredentials();
     expect(result).toBeUndefined();
     expect(vscodeMock.inputs).toHaveLength(1);
+  });
+});
+
+describe('会话级内存凭据缓存与两段流（authRunOptions / svnCli / remoteContent）', () => {
+  beforeEach(() => {
+    vscodeMock.inputs.length = 0;
+    vscodeMock.results.length = 0;
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.resetModules();
+  });
+
+  async function loadAuth() {
+    const channels: Array<{ lines: string[] }> = [];
+    vi.doMock('vscode', () => ({
+      window: {
+        showInputBox: (options: { prompt?: string; value?: string; password?: boolean }) => {
+          vscodeMock.inputs.push(options);
+          return Promise.resolve(vscodeMock.results.shift());
+        },
+        createOutputChannel: () => {
+          const ch = { lines: [] as string[], appendLine: (l: string) => ch.lines.push(l), show: () => {}, dispose: () => {} };
+          channels.push(ch);
+          return ch;
+        },
+      },
+      workspace: {
+        getConfiguration: () => ({ get: (_k: string, fallback: unknown) => fallback }),
+      },
+    }));
+    const mod = await import('../src/host/auth');
+    mod.resetAuthCache();
+    mod.resetAuthFlight();
+    return { mod, channels };
+  }
+
+  it('首次补录成功后写入会话缓存，后续同源串行命令直接预注入（不再弹窗且记录脱敏用户名）', async () => {
+    const { mod, channels } = await loadAuth();
+    const scope = authScopeOfUrl('https://svn.example.com:443/repo/trunk')!;
+    const calls: string[][] = [];
+    let attempt = 0;
+    const runner = (async (_svn: string, args: string[]) => {
+      calls.push(args);
+      attempt += 1;
+      if (attempt === 1) {
+        return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+      }
+      return runResult({ stdout: 'ok', exitCode: 0 });
+    }) as Runner;
+
+    vscodeMock.results.push('alice', 's3cret-pass');
+    await runOrThrowWithRunner('svn', ['info', '--', 'https://svn.example.com/repo/trunk@'], mod.authRunOptions(scope), runner);
+    expect(vscodeMock.inputs).toHaveLength(2);
+    expect(mod.hasCachedCredentials(scope)).toBe(true);
+
+    // 同一主机省略端口与显式 :443 共享同源缓存，直接预注入参数不弹窗。
+    const sameOriginScope = authScopeOfUrl('https://svn.example.com/repo/branches')!;
+    await runOrThrowWithRunner('svn', ['list', '--', 'https://svn.example.com/repo/branches@'], mod.authRunOptions(sameOriginScope), runner);
+    expect(vscodeMock.inputs).toHaveLength(2);
+    expect(calls[2]).toEqual([
+      'list', '--username', 'alice', '--password', 's3cret-pass', '--', 'https://svn.example.com/repo/branches@',
+    ]);
+    const allLogs = channels.flatMap((c) => c.lines).join('\n');
+    expect(allLogs).toContain('使用本次会话缓存凭据（用户：alice）');
+    expect(allLogs).not.toContain('s3cret-pass');
+  });
+
+  it('服务端改密导致预注入缓存失效：立即清缓存并最多重弹一次；新凭据仍错则中止不死循环', async () => {
+    const { mod } = await loadAuth();
+    const scope = authScopeOfUrl('http://svn.example.com/repo')!;
+    mod.setCachedCredentials(scope, { username: 'alice', password: 'old-password' });
+
+    const calls: string[][] = [];
+    const runner = (async (_svn: string, args: string[]) => {
+      calls.push(args);
+      if (args.includes('new-password')) {
+        return runResult({ stdout: 'ok', exitCode: 0 });
+      }
+      return runResult({ exitCode: 1, stderr: 'svn: E170001: Authentication failed' });
+    }) as Runner;
+
+    vscodeMock.results.push('alice', 'new-password');
+    const res = await runOrThrowWithRunner('svn', ['ls', '--', 'http://svn.example.com/repo@'], mod.authRunOptions(scope), runner);
+    expect(res.stdout).toBe('ok');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain('old-password');
+    expect(calls[1]).toContain('new-password');
+    expect(mod.getCachedCredentials(scope)).toEqual({ username: 'alice', password: 'new-password' });
+
+    // 新凭据仍然认证失败时：清缓存、仅弹窗一次即报错，绝不死循环。
+    vscodeMock.results.push('bob', 'still-wrong');
+    mod.setCachedCredentials(scope, { username: 'alice', password: 'expired' });
+    const alwaysFail = (async (_svn: string, args: string[]) => {
+      calls.push(args);
+      return runResult({ exitCode: 1, stderr: 'svn: E170001: Authentication failed' });
+    }) as Runner;
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'http://svn.example.com/repo@'], mod.authRunOptions(scope), alwaysFail),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+    expect(calls).toHaveLength(4);
+
+    // 预注入缓存失效后用户在补录弹窗点击取消：旧缓存已清除、不写回、直接报错。
+    mod.setCachedCredentials(scope, { username: 'alice', password: 'expired' });
+    vscodeMock.results.push(undefined);
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'http://svn.example.com/repo@'], mod.authRunOptions(scope), alwaysFail),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+    expect(calls).toHaveLength(5);
+  });
+
+  it('入缓存严格守卫：业务错误（E200009/E175013/svn:// Authorization failed）可确认入缓存，网络/证书/超时/取消/认证失败绝不入缓存', async () => {
+    const { mod } = await loadAuth();
+    const scope = authScopeOfUrl('https://svn.example.com/repo')!;
+
+    // 1. 认证失败重试遇 E200009（服务端业务错误，说明身份已通过）→ 入缓存。
+    let step = 0;
+    const bizRunner = (async () => {
+      step += 1;
+      if (step === 1) return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+      return runResult({ exitCode: 1, stderr: 'svn: E200009: Could not list all targets' });
+    }) as Runner;
+    vscodeMock.results.push('yu', 'good-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo/missing@'], mod.authRunOptions(scope), bizRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.getCachedCredentials(scope)).toEqual({ username: 'yu', password: 'good-pass' });
+
+    // 1b. HTTP 权限拒绝（实测 E170013 + E175013）表明认证已通过，不应被 E170013 误判为网络错误，须入缓存。
+    mod.clearSessionCredentials();
+    let httpPermStep = 0;
+    const httpPermRunner = (async () => {
+      httpPermStep += 1;
+      if (httpPermStep === 1) return runResult({ exitCode: 1, stderr: 'svn: E170013: Unable to connect\nsvn: E215004: Authentication failed' });
+      return runResult({ exitCode: 1, stderr: 'svn: E170013: Unable to connect\nsvn: E175013: Access to \'/repo/secret\' forbidden' });
+    }) as Runner;
+    vscodeMock.results.push('readonly', 'perm-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo/secret@'], mod.authRunOptions(scope), httpPermRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.getCachedCredentials(scope)).toEqual({ username: 'readonly', password: 'perm-pass' });
+
+    // 1c. svn:// 权限拒绝（E170001 Authorization failed）同样表明认证已通过，须入缓存。
+    const svnScope = authScopeOfUrl('svn://svn.example.com/repo')!;
+    let svnPermStep = 0;
+    const svnPermRunner = (async () => {
+      svnPermStep += 1;
+      if (svnPermStep === 1) return runResult({ exitCode: 1, stderr: "svn: E170001: Can't get username or password" });
+      return runResult({ exitCode: 1, stderr: 'svn: E170001: Authorization failed' });
+    }) as Runner;
+    vscodeMock.results.push('readonly-svn', 'svn-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'svn://svn.example.com/repo/secret@'], mod.authRunOptions(svnScope), svnPermRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.getCachedCredentials(svnScope)).toEqual({ username: 'readonly-svn', password: 'svn-pass' });
+
+    // 2. 重试遭遇网络失败、证书校验失败（E230001）、TIMEOUT 或 CANCELLED → 绝不入缓存。
+    mod.clearSessionCredentials();
+    const netRunner = (async (_s: string, args: string[]) => {
+      if (!args.includes('--password')) {
+        return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+      }
+      throw new SvnError({ message: 'timeout', command: args, code: 'TIMEOUT', stderr: 'svn: E175012: timed out' });
+    }) as Runner;
+    vscodeMock.results.push('yu', 'unknown-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), netRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+
+    const certRunner = (async (_s: string, args: string[]) => {
+      if (!args.includes('--password')) {
+        return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+      }
+      return runResult({ exitCode: 1, stderr: 'svn: E170013: Unable to connect\nsvn: E230001: Server SSL certificate verification failed' });
+    }) as Runner;
+    vscodeMock.results.push('yu', 'cert-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), certRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+
+    const cancelRunner = (async (_s: string, args: string[]) => {
+      if (!args.includes('--password')) {
+        return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+      }
+      throw new SvnError({ message: 'cancelled', command: args, code: 'CANCELLED' });
+    }) as Runner;
+    vscodeMock.results.push('yu', 'cancel-pass');
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), cancelRunner),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+
+    // 3. 预注入遇到网络错误：既不报错污染，也不错误清除已有缓存。
+    mod.setCachedCredentials(scope, { username: 'yu', password: 'valid-pass' });
+    const netFailWithCache = (async () =>
+      runResult({ exitCode: 1, stderr: 'svn: E175002: Unexpected HTTP status 502' })) as Runner;
+    await expect(
+      runOrThrowWithRunner('svn', ['ls', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), netFailWithCache),
+    ).rejects.toBeInstanceOf(SvnError);
+    expect(mod.hasCachedCredentials(scope)).toBe(true);
+  });
+
+  it('scope 为 undefined 时绝对不读写缓存，不同源彼此隔离，clearSessionCredentials 清空全部', async () => {
+    const { mod } = await loadAuth();
+    expect(mod.authRunOptions(undefined)).toEqual({});
+    mod.setCachedCredentials(undefined, { username: 'bad', password: 'bad' });
+    expect(mod.getCachedCredentials(undefined)).toBeUndefined();
+    expect(mod.hasCachedCredentials(undefined)).toBe(false);
+
+    const scopeA = authScopeOfUrl('http://a.example.com/repo')!;
+    const scopeB = authScopeOfUrl('https://b.example.com:8443/repo')!;
+    mod.setCachedCredentials(scopeA, { username: 'ua', password: 'pa' });
+    mod.setCachedCredentials(scopeB, { username: 'ub', password: 'pb' });
+    expect(mod.getCachedCredentials(scopeA)?.username).toBe('ua');
+    expect(mod.getCachedCredentials(scopeB)?.username).toBe('ub');
+
+    mod.clearSessionCredentials();
+    expect(mod.hasCachedCredentials(scopeA)).toBe(false);
+    expect(mod.hasCachedCredentials(scopeB)).toBe(false);
+  });
+
+  it('runToFileWithAuthRetryWithRunner：同步支持预注入缓存命中与改密失效自愈', async () => {
+    const { mod } = await loadAuth();
+    const scope = authScopeOfUrl('https://svn.example.com/repo')!;
+    mod.setCachedCredentials(scope, { username: 'yu', password: 'stale-pass' });
+
+    const seenArgs: string[][] = [];
+    const fakeRunToFile = (async (_svn: string, args: string[]) => {
+      seenArgs.push(args);
+      if (args.includes('fresh-pass')) {
+        return { stdout: '', stderr: '', exitCode: 0, bytesWritten: 10, filePath: '/tmp/out.bin' };
+      }
+      return { stdout: '', stderr: 'svn: E170001: Authentication failed', exitCode: 1, bytesWritten: 0 };
+    }) as unknown as Parameters<typeof runToFileWithAuthRetryWithRunner>[3];
+
+    vscodeMock.results.push('yu', 'fresh-pass');
+    const result = await runToFileWithAuthRetryWithRunner(
+      'svn',
+      ['cat', '-r', '1', '--non-interactive', '--', 'https://svn.example.com/repo/a.bin@1'],
+      { targetPath: '/tmp/out.bin', ...mod.authRunOptions(scope, undefined, 'browse') },
+      fakeRunToFile,
+    );
+    expect(result.exitCode).toBe(0);
+    expect(seenArgs).toHaveLength(2);
+    expect(seenArgs[0]).toContain('stale-pass');
+    expect(seenArgs[1]).toContain('fresh-pass');
+    expect(mod.getCachedCredentials(scope)).toEqual({ username: 'yu', password: 'fresh-pass' });
+  });
+
+  it('并发单飞与会话缓存协同：同源并发 401 只弹一次框写缓存，慢请求旧缓存失效不误删新凭据（CAS）', async () => {
+    const { mod } = await loadAuth();
+    const scope = authScopeOfUrl('https://svn.example.com/repo')!;
+    const calls: string[][] = [];
+    const runner = (async (_svn: string, args: string[]) => {
+      calls.push(args);
+      if (args.includes('pass-v1')) {
+        return runResult({ stdout: `ok:${args[0]}`, exitCode: 0 });
+      }
+      return runResult({ exitCode: 1, stderr: 'svn: E215004: Authentication failed' });
+    }) as Runner;
+
+    // 1. 两个同源并发无缓存请求同时遇 401：单飞只弹一次输入框（2 次 showInputBox），均成功且写入缓存。
+    vscodeMock.results.push('alice', 'pass-v1');
+    const [r1, r2] = await Promise.all([
+      runOrThrowWithRunner('svn', ['info', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), runner),
+      runOrThrowWithRunner('svn', ['list', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), runner),
+    ]);
+    expect(r1.stdout).toBe('ok:info');
+    expect(r2.stdout).toBe('ok:list');
+    expect(vscodeMock.inputs).toHaveLength(2);
+    expect(mod.getCachedCredentials(scope)).toEqual({ username: 'alice', password: 'pass-v1' });
+
+    // 后续串行请求直接预注入，不再弹窗。
+    const r3 = await runOrThrowWithRunner('svn', ['cat', '--', 'https://svn.example.com/repo/a@1'], mod.authRunOptions(scope), runner);
+    expect(r3.stdout).toBe('ok:cat');
+    expect(vscodeMock.inputs).toHaveLength(2);
+
+    // 2. CAS 竞态防线：A 与 B 同时预注入 oldCreds，A 先失败自愈更新为 newCreds，随后慢请求 B 对 oldCreds 调 onCredentialsRejected 不误删 newCreds。
+    const oldCreds = { username: 'alice', password: 'expired-pass' };
+    const newCreds = { username: 'alice', password: 'new-pass' };
+    mod.setCachedCredentials(scope, oldCreds);
+    const authOpts = mod.authRunOptions(scope);
+
+    let releaseSlowB!: () => void;
+    const slowBGate = new Promise<void>((resolve) => {
+      releaseSlowB = resolve;
+    });
+    const raceRunner = (async (_svn: string, args: string[]) => {
+      if (args[0] === 'list' && args.includes('expired-pass')) {
+        await slowBGate;
+        return runResult({ exitCode: 1, stderr: 'svn: E170001: Authentication failed' });
+      }
+      if (args.includes('new-pass')) {
+        return runResult({ stdout: `ok:${args[0]}`, exitCode: 0 });
+      }
+      return runResult({ exitCode: 1, stderr: 'svn: E170001: Authentication failed' });
+    }) as Runner;
+
+    vscodeMock.results.push('alice', 'new-pass');
+    // 启动慢请求 B（已预注入 expired-pass）并让出事件循环，等待其进入 raceRunner；
+    // 然后执行请求 A 先失败并自愈写入 new-pass；最后释放慢请求 B 触发失效回调。
+    const slowBPromise = runOrThrowWithRunner('svn', ['list', '--', 'https://svn.example.com/repo@'], authOpts, raceRunner);
+    await Promise.resolve();
+    const fastA = await runOrThrowWithRunner('svn', ['info', '--', 'https://svn.example.com/repo@'], authOpts, raceRunner);
+    expect(fastA.stdout).toBe('ok:info');
+    expect(mod.getCachedCredentials(scope)).toEqual(newCreds);
+
+    // 若此时直接按旧凭据调用 onCredentialsRejected（CAS 检查），缓存中的 newCreds 绝不能被误删；
+    // 同时 B 本身也会重试并成功，最终缓存仍为 newCreds。
+    authOpts.onCredentialsRejected?.(scope, oldCreds);
+    expect(mod.getCachedCredentials(scope)).toEqual(newCreds);
+
+    vscodeMock.results.push('alice', 'new-pass');
+    releaseSlowB();
+    const slowB = await slowBPromise;
+    expect(slowB.stdout).toBe('ok:list');
+    expect(mod.getCachedCredentials(scope)).toEqual(newCreds);
+  });
+
+  it('在途预注入请求完成不复活手动清除的缓存，也不覆写并发更新的新凭据；已取消信号不预注入', async () => {
+    const { mod, channels } = await loadAuth();
+    const scope = authScopeOfUrl('https://svn.example.com/repo')!;
+    const oldCreds = { username: 'alice', password: 'old-pass' };
+    const newCreds = { username: 'alice', password: 'new-pass' };
+
+    // 1. 预注入请求在途期间执行 clearSessionCredentials()：完成后不能复活 oldCreds。
+    mod.setCachedCredentials(scope, oldCreds);
+    let releaseCat!: () => void;
+    const catGate = new Promise<void>((resolve) => { releaseCat = resolve; });
+    const inFlightRunner = (async (_svn: string, args: string[]) => {
+      if (args[0] === 'cat') {
+        await catGate;
+        return runResult({ stdout: 'file-body', exitCode: 0 });
+      }
+      return runResult({ stdout: 'ok', exitCode: 0 });
+    }) as Runner;
+    const catPromise = runOrThrowWithRunner('svn', ['cat', '--', 'https://svn.example.com/repo/a@1'], mod.authRunOptions(scope), inFlightRunner);
+    await Promise.resolve();
+    mod.clearSessionCredentials();
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+    releaseCat();
+    expect((await catPromise).stdout).toBe('file-body');
+    expect(mod.hasCachedCredentials(scope)).toBe(false);
+
+    // 2. 慢预注入请求 A（使用 oldCreds 成功）晚于请求 B（自愈写入 newCreds）结束：不能把缓存覆写回 oldCreds。
+    mod.setCachedCredentials(scope, oldCreds);
+    let releaseSlowA!: () => void;
+    const slowAGate = new Promise<void>((resolve) => { releaseSlowA = resolve; });
+    const overwriteRaceRunner = (async (_svn: string, args: string[]) => {
+      if (args[0] === 'log' && args.includes('old-pass')) {
+        await slowAGate;
+        return runResult({ stdout: 'log-body', exitCode: 0 });
+      }
+      if (args[0] === 'info' && args.includes('new-pass')) {
+        return runResult({ stdout: 'info-ok', exitCode: 0 });
+      }
+      return runResult({ exitCode: 1, stderr: 'svn: E170001: Authentication failed' });
+    }) as Runner;
+    const slowAPromise = runOrThrowWithRunner('svn', ['log', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), overwriteRaceRunner);
+    await Promise.resolve();
+    vscodeMock.results.push('alice', 'new-pass');
+    const fastB = await runOrThrowWithRunner('svn', ['info', '--', 'https://svn.example.com/repo@'], mod.authRunOptions(scope), overwriteRaceRunner);
+    expect(fastB.stdout).toBe('info-ok');
+    expect(mod.getCachedCredentials(scope)).toEqual(newCreds);
+    releaseSlowA();
+    expect((await slowAPromise).stdout).toBe('log-body');
+    expect(mod.getCachedCredentials(scope)).toEqual(newCreds);
+
+    // 3. 已取消信号进入时（即使缓存存在）立即抛出 CANCELLED，不触发预注入日志也不调用 runner。
+    mod.setCachedCredentials(scope, newCreds);
+    const abort = new AbortController();
+    abort.abort();
+    const linesBeforeCancel = channels.flatMap((c) => c.lines).length;
+    const neverCalledRunner = vi.fn() as unknown as Runner;
+    await expect(
+      runOrThrowWithRunner(
+        'svn',
+        ['info', '--', 'https://svn.example.com/repo@'],
+        { ...mod.authRunOptions(scope, abort.signal), signal: abort.signal },
+        neverCalledRunner,
+      ),
+    ).rejects.toMatchObject({ code: 'CANCELLED' });
+    expect(neverCalledRunner).not.toHaveBeenCalled();
+    expect(channels.flatMap((c) => c.lines).slice(linesBeforeCancel)).toHaveLength(0);
   });
 });

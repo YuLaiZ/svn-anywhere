@@ -18,7 +18,7 @@ import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_ENCODING_FALLBACK, DEFAULT_OUTPUT_ENCODING, decodeBuffer, type DecodingFallbackNotice } from './encoding';
-import { INSUFFICIENT_DISK, OUTPUT_TOO_LARGE, SvnError, assertSuccess, classifyAuthFailure, extractSvnErrorCodes, tailText } from './errors';
+import { INSUFFICIENT_DISK, OUTPUT_TOO_LARGE, SvnError, assertSuccess, classifyAuthFailure, extractSvnErrorCodes, isCertificateFailure, isNetworkFailure, tailText, type AuthFailureKind } from './errors';
 import { redactArgs } from './redact';
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -110,6 +110,26 @@ export interface RunOptions {
    * HTTP 的 `E175013` 同样归 permission。未传时保持 M1–M3 的按码判定行为。
    */
   authScope?: AuthScope;
+  /**
+   * 命中同源会话缓存时的同步读取回调：在首次 spawn 前按 authScope 读取
+   * 内存凭据并直接预注入参数，省去一次 401/认证失败往返。
+   */
+  getCachedCredentials?: (scope: AuthScope) => AuthCredentials | undefined;
+  /**
+   * 凭据经服务端确切非认证响应（exitCode === 0 或服务端业务错误）验证通过时
+   * 回调：用于写入/刷新会话内存缓存。进程级或网络/证书/认证失败不会回调。
+   */
+  onCredentialsAccepted?: (scope: AuthScope, credentials: AuthCredentials) => void;
+  /**
+   * 预注入缓存凭据仍遭遇认证失败时回调：传入受拒凭据，用于按 CAS 语义
+   * 仅在缓存仍等于该凭据时失效该 scope（避免并发下误删刚更新的新凭据），
+   * 随后允许触发最多一次弹窗补录重试。
+   */
+  onCredentialsRejected?: (scope: AuthScope, rejected?: AuthCredentials) => void;
+  /**
+   * 首执行预注入会话缓存凭据时的脱敏可观测性回调（仅传用户名，绝不传密码）。
+   */
+  onCachedCredentialsUsed?: (scope: AuthScope, username: string) => void;
   /**
    * 认证补录重试执行前的回调，参数为注入 --username/--password 后的重试
    * args（含明文密码；注入位置见 runOrThrowWithRunner——`--` 之前或尾部）；
@@ -772,6 +792,58 @@ interface AuthRetryOutcome {
   failure?: SvnError;
 }
 
+/** 凭据按统一规则注入：插在 `--` 分隔符之前（无 `--` 时追加在尾部）。 */
+export function injectCredentialArgs(args: string[], credentials: AuthCredentials): string[] {
+  const credentialArgs = ['--username', credentials.username, '--password', credentials.password];
+  const separator = args.indexOf('--');
+  return separator < 0
+    ? [...args, ...credentialArgs]
+    : [...args.slice(0, separator), ...credentialArgs, ...args.slice(separator)];
+}
+
+/**
+ * 清除 RunOptions 中所有凭据与会话缓存回调字段：供非凭据协议（file/svn+ssh）
+ * 与纯本地写操作剥离认证上下文，防止意外读写会话凭据缓存。
+ */
+export function stripCredentialOptions<T extends RunOptions>(options: T): T {
+  return {
+    ...options,
+    authScope: undefined,
+    getCredentials: undefined,
+    getCachedCredentials: undefined,
+    onCredentialsAccepted: undefined,
+    onCredentialsRejected: undefined,
+    onCachedCredentialsUsed: undefined,
+  };
+}
+
+/**
+ * 判定本次失败是否属于“已通过服务端身份校验的非认证业务响应”：
+ * 仅当存在真实进程退出结果（排除超时/取消/启动失败/超限等进程级异常），
+ * 且不是 auth 失败、不是网络/传输失败、不是服务器证书失败时返回 true；
+ * 服务端明确返回的权限拒绝（authKind === 'permission'，如 HTTP E170013+E175013
+ * 或 svn:// E170001 Authorization failed）表明身份已校验通过，优先判为 true。
+ */
+export function isServerNonAuthResponse(
+  settled: RunResult | undefined,
+  failure: SvnError,
+  authKind: AuthFailureKind | undefined,
+): boolean {
+  if (settled === undefined) {
+    return false;
+  }
+  if (authKind === 'auth') {
+    return false;
+  }
+  if (authKind === 'permission') {
+    return true;
+  }
+  if (isNetworkFailure(failure.stderr) || isCertificateFailure(failure.stderr)) {
+    return false;
+  }
+  return true;
+}
+
 /** 补录重试与只读重试的共用循环，runOrThrow 与 runWithAuthRetry 都建在它上面。 */
 async function executeWithAuthRetry(
   svnPath: string,
@@ -781,14 +853,26 @@ async function executeWithAuthRetry(
 ): Promise<AuthRetryOutcome> {
   let currentArgs = args;
   let currentOptions = options;
-  let authenticated = false;
+  let usedCached = false;
+  let prompted = false;
   let retried = false;
+  let activeCredentials: AuthCredentials | undefined;
   const retry = ['info', 'list', 'log'].includes(args[0]) ? options.retryReadOnly : undefined;
   const checkCancelled = () => {
     if (options.signal?.aborted) {
       throw new SvnError({ message: 'SVN 操作已取消', command: args, cwd: options.cwd, code: 'CANCELLED' });
     }
   };
+  checkCancelled();
+  if (options.authScope !== undefined && options.getCachedCredentials !== undefined) {
+    const cached = options.getCachedCredentials(options.authScope);
+    if (cached !== undefined) {
+      usedCached = true;
+      activeCredentials = cached;
+      currentArgs = injectCredentialArgs(args, cached);
+      options.onCachedCredentialsUsed?.(options.authScope, cached.username);
+    }
+  }
   for (;;) {
     checkCancelled();
     let settled: RunResult | undefined;
@@ -796,6 +880,9 @@ async function executeWithAuthRetry(
     try {
       settled = await runner(svnPath, currentArgs, currentOptions);
       if (settled.exitCode === 0) {
+        if (prompted && activeCredentials !== undefined && options.authScope !== undefined) {
+          options.onCredentialsAccepted?.(options.authScope, activeCredentials);
+        }
         return { result: settled };
       }
       // 命令级失败：与 assertSuccess 相同的错误对象，参与下面的补录与只读重试判定。
@@ -807,19 +894,34 @@ async function executeWithAuthRetry(
     }
     checkCancelled();
     const authKind = classifyAuthFailure(failure.stderr, options.authScope?.scheme);
-    if (authKind === 'auth' && options.getCredentials && !authenticated) {
-      const credentials = await options.getCredentials(options.authScope);
-      checkCancelled();
-      if (!credentials) return { failure, result: settled };
-      authenticated = true;
-      const credentialArgs = ['--username', credentials.username, '--password', credentials.password];
-      const separator = args.indexOf('--');
-      currentArgs = separator < 0
-        ? [...args, ...credentialArgs]
-        : [...args.slice(0, separator), ...credentialArgs, ...args.slice(separator)];
-      const onExit = options.onCredentialRetry?.(currentArgs);
-      currentOptions = typeof onExit === 'function' ? { ...options, onExit } : options;
-      continue;
+    if (
+      prompted &&
+      activeCredentials !== undefined &&
+      options.authScope !== undefined &&
+      isServerNonAuthResponse(settled, failure, authKind)
+    ) {
+      options.onCredentialsAccepted?.(options.authScope, activeCredentials);
+    }
+    if (authKind === 'auth') {
+      if (usedCached && !prompted) {
+        const rejectedCredentials = activeCredentials;
+        usedCached = false;
+        activeCredentials = undefined;
+        if (options.authScope !== undefined) {
+          options.onCredentialsRejected?.(options.authScope, rejectedCredentials);
+        }
+      }
+      if (options.getCredentials && !prompted) {
+        const credentials = await options.getCredentials(options.authScope);
+        checkCancelled();
+        if (!credentials) return { failure, result: settled };
+        prompted = true;
+        activeCredentials = credentials;
+        currentArgs = injectCredentialArgs(args, credentials);
+        const onExit = options.onCredentialRetry?.(currentArgs);
+        currentOptions = typeof onExit === 'function' ? { ...options, onExit } : options;
+        continue;
+      }
     }
     if (retry && !retried && !authKind && isTransientReadFailure(failure)) {
       retried = true;

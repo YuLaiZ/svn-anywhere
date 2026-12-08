@@ -133,6 +133,11 @@ export function isNetworkFailure(text: string): boolean {
   return extractSvnErrorCodes(text).some((code) => (NETWORK_ERROR_CODES as readonly string[]).includes(code));
 }
 
+/** 判断输出是否属于服务器证书校验失败（按 6 位错误码，不依赖错误文本）。 */
+export function isCertificateFailure(text: string): boolean {
+  return extractSvnErrorCodes(text).some((code) => (CERTIFICATE_ERROR_CODES as readonly string[]).includes(code));
+}
+
 /** 命令退出码非零时抛出 SvnError；错误消息与 stderr 都做尾部截断。 */
 export function assertSuccess(result: {
   stdout: string;

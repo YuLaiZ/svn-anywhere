@@ -88,6 +88,8 @@ const state = {
   clipboard: [],
   /** env.openExternal 打开记录（uri.toString()）。 */
   openedExternal: [],
+  /** window.showInputBox 调用计数。 */
+  inputBoxCalls: 0,
 };
 
 /* ------------------------------------------------------------------ *
@@ -473,7 +475,31 @@ function makeTextEditor(document, showOptions = {}) {
   return editor;
 }
 
+class FakeCancellationTokenSource {
+  constructor() {
+    this._listeners = [];
+    this.token = {
+      isCancellationRequested: false,
+      onCancellationRequested: (listener) => {
+        this._listeners.push(listener);
+        return { dispose() {} };
+      },
+    };
+  }
+  cancel() {
+    if (this.token.isCancellationRequested) return;
+    this.token.isCancellationRequested = true;
+    for (const listener of this._listeners) {
+      listener();
+    }
+  }
+  dispose() {
+    this._listeners.length = 0;
+  }
+}
+
 const fakeVscode = {
+  CancellationTokenSource: FakeCancellationTokenSource,
   ProgressLocation: { Notification: 15 },
   ViewColumn: { Active: 1, Beside: 2 },
   OverviewRulerLane: OVERVIEW_RULER_LANE,
@@ -563,6 +589,7 @@ const fakeVscode = {
       return task({ report() {} }, { onCancellationRequested: () => ({ dispose() {} }) });
     },
     showInputBox() {
+      state.inputBoxCalls += 1;
       // 队列优先：驱动「非法输入提示后重试」链路；元素 undefined 表示该次取消。
       if (state.inputQueue.length > 0) {
         return Promise.resolve(state.inputQueue.shift());
@@ -2777,6 +2804,7 @@ async function main() {
       statusText49.slice(-300));
     check('其它频道同样不含替换符', !channelTextOf('SVN Anywhere').includes('\uFFFD'), '');
   } finally {
+    await state.registered.get('svnAnywhere.clearSessionCredentials')();
     state.configOverrides = undefined;
     rmSync(wrapDir, { recursive: true, force: true });
     rmSync(wc49, { recursive: true, force: true });
@@ -2851,6 +2879,23 @@ async function main() {
     state.confirmResult = undefined;
     state.inputQueue = [];
 
+    // --- 会话凭据缓存命中与清除验证 ---
+    const mainBeforeCache50 = (channelByTitle('SVN Anywhere') || { lines: [] }).lines.length;
+    const pickTitlesBeforeCache50 = state.quickPickTitles.length;
+    const inputCallsBeforeCache50 = state.inputBoxCalls;
+    state.inputQueue = [];
+    state.quickPickChoice = undefined;
+    await state.registered.get('svnAnywhere.showRemoteInfo')({ fsPath: wc50, scheme: 'file' });
+    const mainCache50 = channelByTitle('SVN Anywhere').lines.slice(mainBeforeCache50);
+    check('同源会话缓存命中：无凭据弹窗直接读取远端信息（QuickPick 正常弹出）',
+      state.inputBoxCalls === inputCallsBeforeCache50 &&
+      state.quickPickTitles.length > pickTitlesBeforeCache50 &&
+      mainCache50.some((l) => l.includes('使用本次会话缓存凭据（用户：reviewer）')) &&
+      !mainCache50.join('\n').includes('pass123'),
+      `inputCalls=${state.inputBoxCalls - inputCallsBeforeCache50}\n${mainCache50.join('\n').slice(-400)}`);
+
+    await state.registered.get('svnAnywhere.clearSessionCredentials')();
+
     // --- `--` 分隔符语义（P1-1 回归防线）：http 副本 remoteInfo 补录重试 ---
     // 假 svn 按真实 svn 语义把 `--` 之后的 --username/--password 当位置参数
     // （E155007 拦截）；凭据必须插在 `--` 之前，认证补录重试才能生效。
@@ -2872,6 +2917,7 @@ async function main() {
       retryEcho50b.join('\n'));
     state.inputQueue = [];
   } finally {
+    await state.registered.get('svnAnywhere.clearSessionCredentials')();
     state.configOverrides = undefined;
     rmSync(authWrapDir, { recursive: true, force: true });
     rmSync(wc50, { recursive: true, force: true });
@@ -4575,6 +4621,27 @@ async function main() {
         svn(['info', '--show-item', 'depth', scope], wc).trim() === 'files' &&
         existsSync(join(scope, 'V2.1.8')) && !existsSync(join(scope, 'V2.1.9')) && !existsSync(join(scope, 'archive')));
       panel.dispose();
+    } finally {
+      rmSync(lab.lab, { recursive: true, force: true });
+    }
+  }
+
+  console.log('场景 71：一键复制 SVN 地址——含中文目录解码写入剪贴板');
+  {
+    const lab = makeSvnLab();
+    try {
+      const wc71 = lab.checkout('wc71');
+      const cnDir = join(wc71, '中文 目录');
+      mkdirSync(cnDir, { recursive: true });
+      writeFileSync(join(cnDir, '说明.txt'), 'hello\n');
+      svn(['add', '-q', '中文 目录'], wc71);
+      svn(['commit', '-q', '-m', 'add chinese dir'], wc71);
+      const clipBefore71 = state.clipboard.length;
+      await state.registered.get('svnAnywhere.copyRemoteUrl')({ fsPath: join(cnDir, '说明.txt'), scheme: 'file' });
+      const copied71 = state.clipboard.slice(clipBefore71);
+      check('一键复制 SVN 地址：剪贴板收到解码后的中文与空格 URL',
+        copied71.length === 1 && copied71[0].endsWith('/中文 目录/说明.txt') && !copied71[0].includes('%E4'),
+        JSON.stringify(copied71));
     } finally {
       rmSync(lab.lab, { recursive: true, force: true });
     }

@@ -10,13 +10,14 @@ import {
   type SparseNode, type SparsePlan,
 } from '../../../core/sparse';
 import { beginSparseTask, runSparseTask, verifySparseTask, type SparseTaskResult } from '../../../core/sparseTask';
-import { findWorkingCopy } from '../../../core/workspace';
-import { credentialProvider } from '../../auth';
+import { authScopeOfUrl, run, type AuthScope } from '../../../core/svnCli';
+import { escapePeg, findWorkingCopy } from '../../../core/workspace';
+import { authRunOptions } from '../../auth';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { openConflictTarget } from '../../commands/conflicts';
 import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
 import { performUpdatePaths } from '../../commands/update';
-import { decodingRunOptions, logLine, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logLine, showOutput } from '../../output';
 import { strings } from '../../i18n';
 import { createPanel, type PanelHandle } from '../host';
 import type { Intent } from '../protocol';
@@ -62,8 +63,15 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function svnOptions(signal?: AbortSignal) {
-  return { timeoutMs: readTimeoutMs(), getCredentials: credentialProvider(), signal, ...decodingRunOptions('other') };
+function svnOptions(signal?: AbortSignal, scope?: AuthScope, wcRoot?: string) {
+  const svnPath = readSvnPath();
+  return {
+    timeoutMs: readTimeoutMs(),
+    signal,
+    ...decodingRunOptions('other'),
+    ...authRunOptions(scope, signal, 'other'),
+    ...(scope !== undefined ? { onCredentialRetry: (args: string[]) => logCommand(svnPath, args, wcRoot, 'other') } : {}),
+  };
 }
 
 export async function commandDepth(uri?: vscode.Uri): Promise<void> {
@@ -111,6 +119,7 @@ class DepthPanel {
   private saved?: OperationRecord;
   private visibleLimit = 100;
   private hasMore = false;
+  private authScope?: AuthScope;
 
   constructor(private readonly target: WcTarget, extension: vscode.ExtensionContext, cleanup: () => void) {
     this.expanded.add(target.targetPath);
@@ -149,8 +158,10 @@ class DepthPanel {
     this.saved = registry.pendingForWcRoot(this.target.wcRoot)
       .find((item) => kindOf(item) === 'depth-edit' && item.depthIntent?.scopePath === this.target.targetPath);
     if (signal.aborted) return;
+    await this.ensureAuthScope();
+    if (signal.aborted) return;
     const scope = this.target.targetPath;
-    const result = await readSparseListing(readSvnPath(), scope, svnOptions(signal), {
+    const result = await readSparseListing(readSvnPath(), scope, svnOptions(signal, this.authScope, this.target.wcRoot), {
       onLocal: this.listings.has(scope) ? undefined : (listing) => {
         if (signal.aborted) return;
         this.listings.set(scope, listing);
@@ -344,7 +355,7 @@ class DepthPanel {
     const main = this.listings.get(this.target.targetPath);
     if (!main?.remoteRevision && !isLocal(node)) return;
     const ancestor = main?.remoteRevision === undefined ? undefined : { root: node, revision: main.remoteRevision };
-    const listing = await readSparseListing(readSvnPath(), node.path, svnOptions(signal), { parent: ancestor });
+    const listing = await readSparseListing(readSvnPath(), node.path, svnOptions(signal, this.authScope, this.target.wcRoot), { parent: ancestor });
     if (!signal?.aborted) {
       this.listings.set(node.path, listing);
       this.expanded.add(node.path);
@@ -465,7 +476,7 @@ class DepthPanel {
     } else {
       const keep = this.mode === 'keep';
       const changes = new Map(keep ? this.selectedKeep() : this.depthDraft);
-      const snapshot = await readSparseSnapshot(readSvnPath(), scope, svnOptions(this.readAbort?.signal));
+      const snapshot = await readSparseSnapshot(readSvnPath(), scope, svnOptions(this.readAbort?.signal, this.authScope, this.target.wcRoot));
       const plan = planSparseChanges(snapshot, changes, keep, this.target.wcRoot);
       if (!plan.intent.steps.length) {
         this.notice = { id: 'depth-unchanged', title: '当前检出范围已符合所选设置', level: 'info' };
@@ -522,14 +533,14 @@ class DepthPanel {
       if (preview.mode === 'resume') {
         const begin = await registry.beginResume(preview.record.operationId, this.target.wcRoot);
         if (!begin.ok) throw new Error('未完成计划已变化或有其他操作在途，请刷新状态');
-        result = await runSparseTask(registry, svn, begin.record, svnOptions());
+        result = await runSparseTask(registry, svn, begin.record, svnOptions(undefined, this.authScope, this.target.wcRoot));
       } else {
         const scope = preview.plan.intent.scopePath;
         result = await beginSparseTask(registry, svn, this.target.wcRoot, preview.plan, async () => {
           if (!inWorkingCopy(scope, this.target.wcRoot)) throw new Error('工作副本身份已变化');
-          const fresh = await readSparseSnapshot(svn, scope, svnOptions());
+          const fresh = await readSparseSnapshot(svn, scope, svnOptions(undefined, this.authScope, this.target.wcRoot));
           return planSparseChanges(fresh, preview.changes, preview.keep, this.target.wcRoot);
-        }, svnOptions());
+        }, svnOptions(undefined, this.authScope, this.target.wcRoot));
         if (result.kind === 'done') {
           if (preview.keep) this.keepDraft = undefined;
           for (const step of preview.plan.intent.steps) {
@@ -553,12 +564,30 @@ class DepthPanel {
       await this.readRoot();
       return;
     }
-    const result = await verifySparseTask(registry, readSvnPath(), record, svnOptions());
+    const result = await verifySparseTask(registry, readSvnPath(), record, svnOptions(undefined, this.authScope, this.target.wcRoot));
     const titles = {
       applied: '回扫确认该步骤已生效', unchanged: '回扫确认该步骤尚未生效',
       unknown: '回扫仍无法确认，保留写入限制', done: '全部步骤已核实',
     };
     this.notice = { id: 'depth-verified', title: titles[result], level: result === 'unknown' ? 'warn' : 'success' };
     await this.readRoot();
+  }
+
+  private async ensureAuthScope(): Promise<void> {
+    if (this.authScope !== undefined) {
+      return;
+    }
+    try {
+      const res = await run(
+        readSvnPath(),
+        ['info', '--show-item', 'url', escapePeg(this.target.targetPath)],
+        { cwd: this.target.wcRoot, timeoutMs: readTimeoutMs(), ...decodingRunOptions('other') },
+      );
+      if (res.exitCode === 0 && res.stdout.trim() !== '') {
+        this.authScope = authScopeOfUrl(res.stdout.trim());
+      }
+    } catch {
+      this.authScope = undefined;
+    }
   }
 }

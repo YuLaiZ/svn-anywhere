@@ -6,7 +6,7 @@
  *   XML 元数据 → 树 ready；只读面板不出现任何写命令；
  * - 两段式：超过阈值只用无元数据名称列表首屏，不调用 XML；元数据补全
  *   走单节点 info 并显示进度 banner；取消后旧回包不再写入；
- * - 意图路由：展开/选择分离、加载更多、复制原始 URL、打开远端文件、
+ * - 意图路由：展开/选择分离、加载更多、复制 URL（含 %XX 解码）、打开远端文件、
  *   P6 历史交接、关闭面板；页脚 refresh 等价根刷新（读新 HEAD）；
  * - 错误：根 info 失败 → 错误 banner；节点 tooLarge → 行内终态与 banner，
  *   父级/兄弟不受影响；认证取消 → 认证错误终态；
@@ -25,6 +25,9 @@ interface VscodeMockState {
   warning: string[];
   errors: string[];
   clipboard: string[];
+  clipboardError: Error | undefined;
+  clipboardImpl: ((value: string) => Promise<void>) | undefined;
+  channelLines: string[];
   openedExternal: string[];
   executedCommands: string[][];
   panels: FakePanel[];
@@ -36,6 +39,9 @@ const vscodeMock: VscodeMockState = {
   warning: [],
   errors: [],
   clipboard: [],
+  clipboardError: undefined,
+  clipboardImpl: undefined,
+  channelLines: [],
   openedExternal: [],
   executedCommands: [],
   panels: [],
@@ -57,8 +63,10 @@ vi.mock('vscode', () => ({
   },
   window: {
     createOutputChannel: () => ({
-      lines: [] as string[],
-      appendLine() {},
+      lines: vscodeMock.channelLines,
+      appendLine(line: string) {
+        vscodeMock.channelLines.push(line);
+      },
       show() {},
       dispose() {},
     }),
@@ -99,6 +107,12 @@ vi.mock('vscode', () => ({
   env: {
     clipboard: {
       writeText: (value: string) => {
+        if (vscodeMock.clipboardImpl) {
+          return vscodeMock.clipboardImpl(value);
+        }
+        if (vscodeMock.clipboardError) {
+          return Promise.reject(vscodeMock.clipboardError);
+        }
         vscodeMock.clipboard.push(value);
         return Promise.resolve();
       },
@@ -346,6 +360,9 @@ beforeEach(() => {
   vscodeMock.warning.length = 0;
   vscodeMock.errors.length = 0;
   vscodeMock.clipboard.length = 0;
+  vscodeMock.clipboardError = undefined;
+  vscodeMock.clipboardImpl = undefined;
+  vscodeMock.channelLines.length = 0;
   vscodeMock.openedExternal.length = 0;
   vscodeMock.executedCommands.length = 0;
   vscodeMock.panels.length = 0;
@@ -547,7 +564,7 @@ describe('意图路由', () => {
     expect(panel.latestRenderHtml()).toContain('节点 URL');
   });
 
-  it('复制原始 URL、打开远端文件与 P6 历史交接', async () => {
+  it('复制 URL、打开远端文件与 P6 历史交接', async () => {
     const panel = await openRegularDir([{ name: 'a.txt' }]);
     const html = panel.latestRenderHtml();
     // 树行顺序 [根 dir, a.txt]。
@@ -577,6 +594,54 @@ describe('意图路由', () => {
     await waitFor(() => vi.mocked(openHistoryFromNode).mock.calls.length === 1);
     const ref = vi.mocked(openHistoryFromNode).mock.calls[0]?.[0];
     expect(ref).toMatchObject({ rawUrl: `${ROOT_URL}/a.txt`, snapshotRevision: 42, kind: 'file' });
+  });
+
+  it('复制含中文百分号编码的节点 URL 时，剪贴板写入解码后的可读中文地址并校验 toast；写入失败弹错误 toast 并写日志', async () => {
+    const panel = await openRegularDir([{ name: '中文.txt' }]);
+    const html = panel.latestRenderHtml();
+    const selectId = nodeIdOf(html, 'selectBrowserNode', 1);
+    panel.sendIntent({ kind: 'selectBrowserNode', nodeId: selectId });
+    await waitFor(() => fakePanel().latestRenderHtml().includes('data-intent="copyBrowserNodeUrl"'));
+    const copyId = nodeIdOf(fakePanel().latestRenderHtml(), 'copyBrowserNodeUrl');
+    const postedBefore = panel.posted.length;
+    panel.sendIntent({ kind: 'copyBrowserNodeUrl', nodeId: copyId });
+    await waitFor(() => vscodeMock.clipboard.length === 1);
+    expect(vscodeMock.clipboard[0]).toBe(`${ROOT_URL}/中文.txt`);
+    await waitFor(() => panel.posted.slice(postedBefore).some((m) => m.type === 'toast'));
+    const okToast = panel.posted.slice(postedBefore).find((m) => m.type === 'toast');
+    expect(okToast).toMatchObject({ type: 'toast', level: 'info', message: `已复制 URL：${ROOT_URL}/中文.txt` });
+
+    // 剪贴板写入失败：不抛未捕获异常，记录日志并弹出 error toast。
+    vscodeMock.clipboardError = new Error('clipboard locked');
+    const postedBeforeErr = panel.posted.length;
+    const logsBeforeErr = vscodeMock.channelLines.length;
+    panel.sendIntent({ kind: 'copyBrowserNodeUrl', nodeId: copyId });
+    await waitFor(() => panel.posted.slice(postedBeforeErr).some((m) => m.type === 'toast'));
+    const errToast = panel.posted.slice(postedBeforeErr).find((m) => m.type === 'toast');
+    expect(errToast).toMatchObject({ type: 'toast', level: 'error' });
+    expect(String(errToast?.message)).toContain('clipboard locked');
+    expect(vscodeMock.channelLines.slice(logsBeforeErr).some((l) => l.includes('clipboard locked'))).toBe(true);
+  });
+
+  it('复制节点 URL 在剪贴板异步写入期间会话已失效时，不再向已销毁面板推送过时 toast', async () => {
+    const panel = await openRegularDir([{ name: '中文.txt' }]);
+    const selectId = nodeIdOf(panel.latestRenderHtml(), 'selectBrowserNode', 1);
+    panel.sendIntent({ kind: 'selectBrowserNode', nodeId: selectId });
+    await waitFor(() => fakePanel().latestRenderHtml().includes('data-intent="copyBrowserNodeUrl"'));
+    const copyId = nodeIdOf(fakePanel().latestRenderHtml(), 'copyBrowserNodeUrl');
+
+    let resolveWrite: (() => void) | undefined;
+    vscodeMock.clipboardImpl = () => new Promise<void>((resolve) => {
+      resolveWrite = resolve;
+    });
+    const postedBefore = panel.posted.length;
+    panel.sendIntent({ kind: 'copyBrowserNodeUrl', nodeId: copyId });
+    await waitFor(() => resolveWrite !== undefined);
+    // 在 clipboard.writeText 完成前销毁当前面板/会话。
+    panel.dispose();
+    resolveWrite!();
+    await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    expect(panel.posted.slice(postedBefore).some((m) => m.type === 'toast')).toBe(false);
   });
 
   it('行内刷新：重新读取该目录并取消旧回包（旧 names 回包不覆盖新树）', async () => {

@@ -65,9 +65,10 @@ import {
   parseRemoteInfoXml,
   type BrowserError,
 } from '../../../core/remoteBrowse';
+import { displayDecoded } from '../../../core/remoteInfo';
 import { probeRemoteContent, readRemoteText } from '../../../core/remoteContent';
 import { authScopeOfUrl, runOrThrow, urlWithPeg, type AuthScope, type RunOptions } from '../../../core/svnCli';
-import { credentialProvider } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { readHistoryPageSize, readSvnPath, readTimeoutMs } from '../../config';
 import {
   diffOutcomeNotice,
@@ -750,16 +751,12 @@ function toast(level: 'info' | 'error', message: string): void {
 function historyRunOptions(url: string): RunOptions {
   const svnPath = readSvnPath();
   const scope: AuthScope | undefined = authScopeOfUrl(url);
-  const options: RunOptions = {
+  return {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('history'),
+    ...authRunOptions(scope, undefined, 'history'),
     onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'history'),
   };
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-  }
-  return options;
 }
 
 /* ------------------------- 打开面板 ------------------------- */
@@ -1434,10 +1431,10 @@ async function copyHistoryText(
   }
   let value: string | undefined;
   if (copyKind === 'nodeUrl') {
-    value = context.target.url;
+    value = displayDecoded(context.target.url);
   } else if (copyKind === 'targetPath') {
     value = context.localPath
-      ?? (context.target.relativePath === '' ? context.target.repositoryRootUrl : `^/${context.target.relativePath}`);
+      ?? (context.target.relativePath === '' ? displayDecoded(context.target.repositoryRootUrl) : `^/${context.target.relativePath}`);
   } else {
     const revision = Number(/^r(\d+)$/.exec(id)?.[1]);
     const entry = Number.isInteger(revision)
@@ -1458,11 +1455,15 @@ async function copyHistoryText(
   }
   try {
     await vscode.env.clipboard.writeText(value);
-    toast('info', historyText('copied', { value: value.length > 120 ? `${value.slice(0, 120)}…` : value }));
+    if (isSessionCurrent(captured)) {
+      toast('info', historyText('copied', { value: value.length > 120 ? `${value.slice(0, 120)}…` : value }));
+    }
   } catch (err) {
-    toast('error', historyText('copyFailed', {
-      message: err instanceof Error ? err.message : String(err),
-    }));
+    if (isSessionCurrent(captured)) {
+      toast('error', historyText('copyFailed', {
+        message: err instanceof Error ? err.message : String(err),
+      }));
+    }
   }
 }
 
@@ -2297,14 +2298,14 @@ async function compareBase(captured: CapturedSession): Promise<void> {
  * 存在性检查（远端 `svn info URL@revision`）与只读命令同口径地弹框补录。
  */
 function updateRunOptions(url?: string): RunOptions {
-  const options: RunOptions = { ...decodingRunOptions('history') };
   const scope: AuthScope | undefined = url === undefined ? undefined : authScopeOfUrl(url);
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-    options.onCredentialRetry = (args) => logCommand(readSvnPath(), args, undefined, 'history');
-  }
-  return options;
+  return {
+    ...decodingRunOptions('history'),
+    ...authRunOptions(scope, undefined, 'history'),
+    ...(scope !== undefined
+      ? { onCredentialRetry: (args) => logCommand(readSvnPath(), args, undefined, 'history') }
+      : {}),
+  };
 }
 
 function updateTaskCallbacksFor(scope: HistoryResultScope): HistoryUpdateTaskCallbacks {

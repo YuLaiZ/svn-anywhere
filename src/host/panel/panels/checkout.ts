@@ -28,7 +28,6 @@ import {
   checkRemote,
   editableURL,
   escapeUrlPeg,
-  schemeAcceptsCredentials,
   type CheckoutDepth,
   type RemoteIdentity,
 } from '../../../core/checkout';
@@ -52,11 +51,11 @@ import {
   randomOperationId,
   type OperationRecord,
 } from '../../../core/operations';
-import { runOrThrow, type AuthCredentials, type RunOptions } from '../../../core/svnCli';
+import { authScopeOfUrl, runOrThrow, type AuthCredentials, type AuthScope, type RunOptions } from '../../../core/svnCli';
 import { readAllowEmptyCommitMessage, readCheckoutDefaultDepth, readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logLine, showOutput } from '../../output';
-import { promptForCredentials } from '../../auth';
+import { authRunOptions, requestCredentials } from '../../auth';
 import { createPanel, type PanelHandle } from '../host';
 import type { Intent } from '../protocol';
 import type { PanelState } from '../state';
@@ -1082,10 +1081,12 @@ async function handleCheckoutNext(sessionId: string): Promise<void> {
     session = mutate(session);
     pushRender();
   };
-  const getCredentials = schemeAcceptsCredentials(url)
-    ? async () => {
+  const scope = authScopeOfUrl(url);
+  const authOpts = authRunOptions(scope, undefined, 'checkout');
+  const getCredentials = scope
+    ? async (requested?: AuthScope) => {
         applyIfLive((s) => connAuth(s));
-        const creds = await promptForCredentials();
+        const creds = await requestCredentials(requested ?? scope);
         if (!creds) {
           // 补录取消：检查终止回 untested，迟到的失败回包被代次/相位校验丢弃。
           applyIfLive((s) => connAuthCancel(s));
@@ -1105,9 +1106,11 @@ async function handleCheckoutNext(sessionId: string): Promise<void> {
   const result = await checkRemote(svnPath, url, {
     revision,
     timeoutMs: readTimeoutMs(),
+    ...authOpts,
     getCredentials,
     ...decodingRunOptions('checkout'),
     onExit: logCommand(svnPath, args, undefined, 'checkout'),
+    onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, undefined, 'checkout'),
   });
   const outcome = result.ok
     ? { ok: true as const, pinnedRevision: result.pinnedRevision, identity: result.identity }
@@ -1157,7 +1160,7 @@ function finalTargetDir(s: CheckoutPanelState): string | undefined {
 function makeTaskCallbacks(sessionId: string): CheckoutTaskCallbacks {
   let lastPushAt = 0;
   return {
-    getCredentials: () => promptForCredentials(),
+    getCredentials: (scope?: AuthScope, signal?: AbortSignal) => requestCredentials(scope, signal),
     onIdentityConsumed: () => {
       if (!handle || !session || handle.sessionId !== sessionId || session.sessionId !== sessionId) {
         return;
@@ -1769,13 +1772,24 @@ async function handleImportNext(sessionId: string): Promise<void> {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('import'),
   };
+  const scope = authScopeOfUrl(url);
+  const authOpts = authRunOptions(scope, undefined, 'import');
   let credentials: AuthCredentials | undefined;
   for (;;) {
     const runOptions: RunOptions = credentials
-      ? { ...options, getCredentials: async () => credentials }
-      : options;
+      ? {
+          ...options,
+          ...authOpts,
+          onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, undefined, 'import'),
+          getCredentials: async () => credentials,
+        }
+      : {
+          ...options,
+          ...authOpts,
+          getCredentials: undefined,
+        };
     const outcome = await runImportConnCheck(svnPath, parentUrlOf(url), url, runOptions);
-    if (outcome.ok || outcome.failure !== 'auth' || !schemeAcceptsCredentials(url)) {
+    if (outcome.ok || outcome.failure !== 'auth' || !scope) {
       // 非认证失败（或 svn+ssh/file 的认证形态）：直接结论。
       applyIfLive(sessionId, (s) => importConnSettled(s, seq, outcome));
       break;
@@ -1789,7 +1803,7 @@ async function handleImportNext(sessionId: string): Promise<void> {
       // 期间参数已编辑（代次失效）或检查已被终止：不再弹补录。
       break;
     }
-    const creds = await promptForCredentials();
+    const creds = await requestCredentials(scope);
     if (!handle || !session || handle.sessionId !== sessionId) {
       break;
     }
@@ -2011,9 +2025,15 @@ async function handleStartImport(sessionId: string): Promise<void> {
 
   // 远端重检（先父 info 后目标 ls——recheckImportTarget 固定顺序；父身份
   // 比对与 lastChangedRevision 刷新）。targetChanged 与网络/认证失败分列。
-  const recheck = await recheckImportTarget(readSvnPath(), parentUrl, url, parentIdentity, {
+  const recheckSvnPath = readSvnPath();
+  const recheckAuthScope = authScopeOfUrl(url);
+  const recheck = await recheckImportTarget(recheckSvnPath, parentUrl, url, parentIdentity, {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('import'),
+    ...authRunOptions(recheckAuthScope, undefined, 'import'),
+    ...(recheckAuthScope !== undefined
+      ? { onCredentialRetry: (retryArgs) => logCommand(recheckSvnPath, retryArgs, undefined, 'import') }
+      : {}),
   });
   if (live()) {
     session = setRecheckOutcome(session, recheck);
@@ -2054,7 +2074,7 @@ async function handleStartImport(sessionId: string): Promise<void> {
 function makeImportTaskCallbacks(sessionId: string): ImportTaskCallbacks {
   let lastPushAt = 0;
   return {
-    getCredentials: () => promptForCredentials(),
+    getCredentials: (scope?: AuthScope, signal?: AbortSignal) => requestCredentials(scope, signal),
     onParentIdentityConsumed: () => {
       applyIfLive(sessionId, (s) => consumeParentIdentity(s));
     },
@@ -2215,7 +2235,7 @@ async function handleVerifyImport(sessionId: string): Promise<void> {
       resultScope: scope,
       epoch,
       callbacks: {
-        getCredentials: () => promptForCredentials(),
+        getCredentials: (scope?: AuthScope, signal?: AbortSignal) => requestCredentials(scope, signal),
         onSucceeded: ({ targetUrl }) => {
           // 核实转 committed：URL 历史共用写入（成功第二时点）。
           recordUrlHistory(targetUrl);

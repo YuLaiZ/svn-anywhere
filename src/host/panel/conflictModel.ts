@@ -490,7 +490,10 @@ export type ConflictContentClassifier = (relPath: string) => Promise<ConflictCon
  */
 export type ConflictRemoteAuthorizer = (url: string, options: RunOptions) => Promise<RunOptions | undefined>;
 
-/** 构造注入 RunOptions 的认证提供者（host 层用 credentialProvider 包装）。 */
+/**
+ * 构造注入 RunOptions 的认证提供者。
+ * @deprecated 生产代码（panels/conflicts.ts）已改用 authRunOptions 统一接入会话缓存，仅保留供既有单测兼容。
+ */
 export function createRemoteAuthorizer(
   provider: (scope?: AuthScope) => Promise<AuthCredentials | undefined>,
 ): ConflictRemoteAuthorizer {

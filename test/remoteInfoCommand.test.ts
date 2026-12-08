@@ -3,8 +3,8 @@
  * 入口回退矩阵（右键 uri → 活动编辑器 → 文件选择框、取消静默）、
  * 读取失败的分类呈现（未版本控制 / svn 缺失 / 普通失败）、认证补录的
  * scheme 分支（http/https/svn 注入、svn+ssh/file 不注入）、QuickPick
- * 条目构造（根缺失时节点 URL 仍可复制、含 @ 相对路径提示）、复制成功
- * 回显原始 URI 与复制失败重开输入框。
+ * 条目构造（根缺失时节点 URL 仍可复制、含 @ 相对路径提示、原始地址次级项）、
+ * 复制成功回显与复制失败重开输入框，以及一键复制命令。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
@@ -102,8 +102,8 @@ vi.mock('../src/core/remoteInfo', async (importOriginal) => {
 });
 
 import { SvnError } from '../src/core/errors';
-import { promptForCredentials } from '../src/host/auth';
-import { commandShowRemoteInfo } from '../src/host/commands/remoteInfo';
+import { authScopeOfUrl } from '../src/core/svnCli';
+import { commandCopyRemoteUrl, commandShowRemoteInfo } from '../src/host/commands/remoteInfo';
 import { disposeOutputChannel, resetOutputState } from '../src/host/output';
 import { format, strings } from '../src/host/i18n';
 import type { RemoteInfoEntry, RemoteInfoReadResult } from '../src/core/remoteInfo';
@@ -236,12 +236,16 @@ describe('读取失败呈现', () => {
 // ---------------------------------------------------------------------------
 
 describe('认证补录 scheme 分支', () => {
-  it.each(['http://h/repo', 'https://h/repo', 'svn://h/repo'])('%s：注入凭据补录回调', async (url) => {
+  it.each(['http://h/repo', 'https://h/repo', 'svn://h/repo'])('%s：注入凭据补录与会话缓存回调', async (url) => {
     remoteInfoMock.readNodeUrl.mockResolvedValue(url);
     remoteInfoMock.readRemoteInfo.mockResolvedValue(fullRead(url));
     await commandShowRemoteInfo(makeUri('/wc'));
     const options = remoteInfoMock.readRemoteInfo.mock.calls[0]?.[2];
-    expect(options?.getCredentials).toBe(promptForCredentials);
+    expect(options?.authScope).toEqual(authScopeOfUrl(url));
+    expect(typeof options?.getCredentials).toBe('function');
+    expect(typeof options?.getCachedCredentials).toBe('function');
+    expect(typeof options?.onCredentialsAccepted).toBe('function');
+    expect(typeof options?.onCredentialsRejected).toBe('function');
     expect(typeof options?.onCredentialRetry).toBe('function');
   });
 
@@ -250,7 +254,9 @@ describe('认证补录 scheme 分支', () => {
     remoteInfoMock.readRemoteInfo.mockResolvedValue(fullRead(url));
     await commandShowRemoteInfo(makeUri('/wc'));
     const options = remoteInfoMock.readRemoteInfo.mock.calls[0]?.[2];
+    expect(options?.authScope).toBeUndefined();
     expect(options?.getCredentials).toBeUndefined();
+    expect(options?.getCachedCredentials).toBeUndefined();
     expect(options?.onCredentialRetry).toBeUndefined();
   });
 });
@@ -260,8 +266,17 @@ describe('认证补录 scheme 分支', () => {
 // ---------------------------------------------------------------------------
 
 describe('QuickPick 展示与复制', () => {
-  it('条目 = 本地路径 + 四信息项；选中节点 URL 复制原始 URI 并回显原样', async () => {
-    const read = fullRead('https://h/repo/%E4%B8%AD%E6%96%87/src');
+  it('条目 = 本地路径 + 四信息项 + 原始编码次要项；纯 ASCII URL 不重复追加原始项；nodeUrl 缺失时不追加原始项', async () => {
+    const read: RemoteInfoReadResult = {
+      ok: true,
+      entries: [
+        entry('nodeUrl', 'https://h/repo/%E4%B8%AD%E6%96%87/src', 'https://h/repo/中文/src'),
+        entry('rootUrl', 'https://h/repo', 'https://h/repo'),
+        entry('uuid', '11111111-2222-3333-4444-555555555555', '11111111-2222-3333-4444-555555555555'),
+        entry('relativePath', '^/%E4%B8%AD%E6%96%87/src', '^/中文/src'),
+      ],
+      missing: [],
+    };
     remoteInfoMock.readRemoteInfo.mockResolvedValue(read);
     vscodeMock.quickPickIndex = 1; // 节点 URL 条目
     await commandShowRemoteInfo(makeUri('/wc/src'));
@@ -271,12 +286,41 @@ describe('QuickPick 展示与复制', () => {
       strings.remoteInfo.labelRootUrl,
       strings.remoteInfo.labelUuid,
       strings.remoteInfo.labelRelativePath,
+      strings.remoteInfo.labelNodeUrlRaw,
     ]);
     expect(vscodeMock.quickPickItems[0]?.detail).toBe('/wc/src');
-    expect(vscodeMock.clipboardText).toEqual(['https://h/repo/%E4%B8%AD%E6%96%87/src']);
+    expect(vscodeMock.clipboardText).toEqual(['https://h/repo/中文/src']);
     expect(vscodeMock.information).toEqual([
-      format(strings.remoteInfo.copied, { value: 'https://h/repo/%E4%B8%AD%E6%96%87/src' }),
+      format(strings.remoteInfo.copied, { value: 'https://h/repo/中文/src' }),
     ]);
+
+    // 选中末尾次要项：仍可复制原始 %XX 编码地址。
+    vscodeMock.clipboardText = [];
+    vscodeMock.information = [];
+    vscodeMock.quickPickIndex = 5;
+    await commandShowRemoteInfo(makeUri('/wc/src'));
+    expect(vscodeMock.clipboardText).toEqual(['https://h/repo/%E4%B8%AD%E6%96%87/src']);
+
+    // 纯 ASCII URL（raw === display）时不出现重复的末尾次要项。
+    remoteInfoMock.readRemoteInfo.mockResolvedValue(fullRead('https://h/repo/trunk/src'));
+    vscodeMock.quickPickIndex = undefined;
+    await commandShowRemoteInfo(makeUri('/wc/src'));
+    expect(vscodeMock.quickPickItems.map((item) => item.label)).toEqual([
+      strings.remoteInfo.labelLocalPath,
+      strings.remoteInfo.labelNodeUrl,
+      strings.remoteInfo.labelRootUrl,
+      strings.remoteInfo.labelUuid,
+      strings.remoteInfo.labelRelativePath,
+    ]);
+
+    // nodeUrl 缺失时不追加末尾原始编码项。
+    remoteInfoMock.readRemoteInfo.mockResolvedValue({
+      ok: true,
+      entries: [entry('rootUrl', 'https://h/repo', 'https://h/repo')],
+      missing: ['nodeUrl', 'uuid', 'relativePath'],
+    });
+    await commandShowRemoteInfo(makeUri('/wc/src'));
+    expect(vscodeMock.quickPickItems.some((item) => item.label === strings.remoteInfo.labelNodeUrlRaw)).toBe(false);
   });
 
   it('仓库根读取失败（rootError）：节点 URL 条目仍可复制，根条目标记不可用', async () => {
@@ -334,7 +378,14 @@ describe('QuickPick 展示与复制', () => {
     expect(vscodeMock.information).toHaveLength(0);
   });
 
-  it('复制失败：提示失败并以原始 URI 为初值重开输入框，不显示成功', async () => {
+  it('复制失败：提示失败并以解码后的可读地址为初值重开输入框，不显示成功', async () => {
+    remoteInfoMock.readRemoteInfo.mockResolvedValue({
+      ok: true,
+      entries: [
+        entry('nodeUrl', 'https://h/repo/%E4%B8%AD%E6%96%87/src', 'https://h/repo/中文/src'),
+      ],
+      missing: ['rootUrl', 'uuid', 'relativePath'],
+    });
     vscodeMock.clipboardError = new Error('clipboard busy');
     vscodeMock.quickPickIndex = 1;
     await commandShowRemoteInfo(makeUri('/wc/src'));
@@ -343,7 +394,7 @@ describe('QuickPick 展示与复制', () => {
     expect(vscodeMock.warning).toHaveLength(1);
     expect(vscodeMock.warning[0]).toContain('clipboard busy');
     expect(vscodeMock.inputBox).toEqual([
-      { prompt: strings.remoteInfo.copyManualPrompt, value: 'https://h/repo/trunk/src', ignoreFocusOut: true },
+      { prompt: strings.remoteInfo.copyManualPrompt, value: 'https://h/repo/中文/src', ignoreFocusOut: true },
     ]);
   });
 
@@ -352,5 +403,59 @@ describe('QuickPick 展示与复制', () => {
     await commandShowRemoteInfo(makeUri('/wc/src'));
     expect(vscodeMock.clipboardText).toHaveLength(0);
     expect(vscodeMock.information).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 一键「复制 SVN 地址」
+// ---------------------------------------------------------------------------
+
+describe('commandCopyRemoteUrl（一键复制 SVN 地址）', () => {
+  it('含中文、空格、@、# 的编码 URL 自动解码后写入剪贴板并回显', async () => {
+    remoteInfoMock.readNodeUrl.mockResolvedValue(
+      'https://h/repo/%E4%B8%AD%E6%96%87/%E7%A9%BA%20%E6%A0%BC/a%40b%23c.txt',
+    );
+    await commandCopyRemoteUrl(makeUri('/wc/中文/空 格/a@b#c.txt'));
+    expect(remoteInfoMock.readRemoteInfo).not.toHaveBeenCalled();
+    expect(vscodeMock.clipboardText).toEqual(['https://h/repo/中文/空 格/a@b#c.txt']);
+    expect(vscodeMock.information).toEqual([
+      format(strings.remoteInfo.copiedUrl, { value: 'https://h/repo/中文/空 格/a@b#c.txt' }),
+    ]);
+  });
+
+  it('无 uri 时复用活动编辑器与文件选择框回退，取消静默返回', async () => {
+    vscodeMock.activeTextEditor = { document: { uri: { scheme: 'file', fsPath: '/wc/editor.ts' } } };
+    remoteInfoMock.readNodeUrl.mockResolvedValue('https://h/repo/trunk/editor.ts');
+    await commandCopyRemoteUrl();
+    expect(remoteInfoMock.readNodeUrl.mock.calls[0]?.[1]).toBe('/wc/editor.ts');
+    expect(vscodeMock.clipboardText).toEqual(['https://h/repo/trunk/editor.ts']);
+
+    vscodeMock.activeTextEditor = undefined;
+    vscodeMock.openDialogResult = undefined;
+    await commandCopyRemoteUrl();
+    expect(vscodeMock.openDialogCalls).toBe(1);
+    expect(remoteInfoMock.readNodeUrl).toHaveBeenCalledTimes(1);
+    expect(vscodeMock.clipboardText).toHaveLength(1);
+  });
+
+  it('未纳管目录或不在工作副本内：仅信息提示，不弹错误模态框', async () => {
+    remoteInfoMock.readNodeUrl.mockRejectedValue(
+      new SvnError({ message: 'svn: E155007', command: ['info'], stderr: 'svn: E155007: Path is not a working copy', code: 'E155007' }),
+    );
+    await commandCopyRemoteUrl(makeUri('/plain'));
+    expect(vscodeMock.information).toEqual([strings.remoteInfo.unversioned]);
+    expect(vscodeMock.error).toHaveLength(0);
+    expect(vscodeMock.clipboardText).toHaveLength(0);
+  });
+
+  it('剪贴板写入失败：弹警告并打开预填解码 URL 的输入框兜底', async () => {
+    vscodeMock.clipboardError = new Error('clipboard denied');
+    remoteInfoMock.readNodeUrl.mockResolvedValue('https://h/repo/%E4%B8%AD%E6%96%87/file.txt');
+    await commandCopyRemoteUrl(makeUri('/wc/中文/file.txt'));
+    await flushAsync();
+    expect(vscodeMock.warning).toHaveLength(1);
+    expect(vscodeMock.inputBox).toEqual([
+      { prompt: strings.remoteInfo.copyManualPrompt, value: 'https://h/repo/中文/file.txt', ignoreFocusOut: true },
+    ]);
   });
 });

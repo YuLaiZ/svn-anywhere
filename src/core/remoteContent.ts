@@ -30,6 +30,7 @@ import {
   SvnError,
   assertSuccess,
   classifyAuthFailure,
+  extractSvnErrorCodes,
 } from './errors';
 import {
   BINARY_PROBE_BYTES,
@@ -45,6 +46,8 @@ import {
 import {
   DEFAULT_DISK_HEADROOM_BYTES,
   DEFAULT_MAX_OUTPUT_FILE_BYTES,
+  injectCredentialArgs,
+  isServerNonAuthResponse,
   runOrThrowWithRunner,
   runStream,
   runToFile,
@@ -414,44 +417,101 @@ export type RemoteFileDownloadResult =
   | { status: 'notFound'; error: BrowserError }
   | { status: 'error'; error: BrowserError };
 
-/** 凭据按 runOrThrow 的同一规则注入：`--` 之前，保持位置参数在尾部。 */
-function injectCredentialArgs(args: string[], credentials: AuthCredentials): string[] {
-  const pair = ['--username', credentials.username, '--password', credentials.password];
-  const separator = args.indexOf('--');
-  return separator >= 0
-    ? [...args.slice(0, separator), ...pair, ...args.slice(separator)]
-    : [...args, ...pair];
+/**
+ * runToFile + 认证补录与会话缓存预注入：
+ * - 若命中同源缓存凭据，首执行直接预注入；
+ * - 若预注入仍遇 auth 失败，立即清缓存并允许最多弹窗重试 1 次；
+ * - 仅当获得服务端非认证响应（exitCode === 0 或非网络/证书/认证业务错误）时才确认入缓存。
+ */
+export async function runToFileWithAuthRetryWithRunner(
+  svnPath: string,
+  args: string[],
+  options: RunToFileOptions,
+  runner: typeof runToFile,
+): Promise<RunToFileResult> {
+  let currentArgs = args;
+  let currentOptions = options;
+  let usedCached = false;
+  let prompted = false;
+  let activeCredentials: AuthCredentials | undefined;
+
+  const checkCancelled = () => {
+    if (options.signal?.aborted) {
+      throw new SvnError({ message: 'SVN 操作已取消', command: args, cwd: options.cwd, code: 'CANCELLED' });
+    }
+  };
+
+  checkCancelled();
+  if (options.authScope !== undefined && options.getCachedCredentials !== undefined) {
+    const cached = options.getCachedCredentials(options.authScope);
+    if (cached !== undefined) {
+      usedCached = true;
+      activeCredentials = cached;
+      currentArgs = injectCredentialArgs(args, cached);
+      options.onCachedCredentialsUsed?.(options.authScope, cached.username);
+    }
+  }
+
+  for (;;) {
+    checkCancelled();
+    const result = await runner(svnPath, currentArgs, currentOptions);
+    if (result.exitCode === 0) {
+      if (prompted && activeCredentials !== undefined && options.authScope !== undefined) {
+        options.onCredentialsAccepted?.(options.authScope, activeCredentials);
+      }
+      return result;
+    }
+    const authKind = classifyAuthFailure(result.stderr, options.authScope?.scheme);
+    if (prompted && activeCredentials !== undefined && options.authScope !== undefined) {
+      const syntheticFailure = new SvnError({
+        message: result.stderr,
+        command: currentArgs,
+        cwd: options.cwd,
+        exitCode: result.exitCode,
+        stderr: result.stderr,
+        code: extractSvnErrorCodes(result.stderr)[0],
+      });
+      if (isServerNonAuthResponse({ stdout: '', stderr: result.stderr, exitCode: result.exitCode }, syntheticFailure, authKind)) {
+        options.onCredentialsAccepted?.(options.authScope, activeCredentials);
+      }
+    }
+    if (authKind !== 'auth') {
+      return result;
+    }
+    if (usedCached && !prompted) {
+      const rejectedCredentials = activeCredentials;
+      usedCached = false;
+      activeCredentials = undefined;
+      if (options.authScope !== undefined) {
+        options.onCredentialsRejected?.(options.authScope, rejectedCredentials);
+      }
+    }
+    if (options.getCredentials === undefined || prompted) {
+      return result;
+    }
+    const credentials = await options.getCredentials(options.authScope);
+    checkCancelled();
+    if (!credentials) {
+      return result;
+    }
+    prompted = true;
+    activeCredentials = credentials;
+    currentArgs = injectCredentialArgs(args, credentials);
+    // 与 svnCli.runOrThrowWithRunner 一致：宿主 logCommand 可返回重试执行的
+    // 退出记录器（命令行脱敏与真实耗时用重试命令那一行）。
+    const retryExit = options.onCredentialRetry?.(currentArgs);
+    currentOptions = typeof retryExit === 'function'
+      ? { ...options, onExit: retryExit }
+      : options;
+  }
 }
 
-/**
- * runToFile + 认证补录：runToFile 把非零退出码当业务结果返回，认证失败
- * 也走该分支；仅在 classifyAuthFailure 判为 auth 且调用方提供
- * getCredentials 时注入凭据重试一次。重试前 runToFile 已删除首个 .part。
- */
 async function runToFileWithAuthRetry(
   svnPath: string,
   args: string[],
   options: RunToFileOptions,
 ): Promise<RunToFileResult> {
-  const first = await runToFile(svnPath, args, options);
-  if (first.exitCode === 0 || options.getCredentials === undefined) {
-    return first;
-  }
-  if (classifyAuthFailure(first.stderr, options.authScope?.scheme) !== 'auth') {
-    return first;
-  }
-  const credentials = await options.getCredentials(options.authScope);
-  if (!credentials) {
-    return first;
-  }
-  const retryArgs = injectCredentialArgs(args, credentials);
-  // 与 svnCli.runOrThrowWithRunner 一致：宿主 logCommand 可返回重试执行的
-  // 退出记录器（命令行脱敏与真实耗时用重试命令那一行）。
-  const retryExit = options.onCredentialRetry?.(retryArgs);
-  const retryOptions = typeof retryExit === 'function'
-    ? { ...options, onExit: retryExit }
-    : options;
-  return runToFile(svnPath, retryArgs, retryOptions);
+  return runToFileWithAuthRetryWithRunner(svnPath, args, options, runToFile);
 }
 
 /**

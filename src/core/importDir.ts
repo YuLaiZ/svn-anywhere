@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import { escapeUrlPeg, encodeEditableURL, normalizeCheckoutUrl, schemeAcceptsCredentials } from './checkout';
 import { SvnError, extractSvnErrorCodes, isAuthFailure } from './errors';
-import { runOrThrow, type RunOptions } from './svnCli';
+import { runOrThrow, stripCredentialOptions, type RunOptions } from './svnCli';
 import { escapePeg } from './workspace';
 import { matchesGlobalIgnores } from './svnConfig';
 
@@ -697,7 +697,7 @@ export function expectedFilePathsFromSnapshot(snapshot: ImportSnapshot): Set<str
 // ---------------------------------------------------------------------------
 
 function credentialedOptions(url: string, options: RunOptions): RunOptions {
-  return schemeAcceptsCredentials(url) ? options : { ...options, getCredentials: undefined };
+  return schemeAcceptsCredentials(url) ? options : stripCredentialOptions(options);
 }
 
 /**

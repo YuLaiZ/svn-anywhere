@@ -5,7 +5,7 @@ import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { SvnError } from './errors';
 import type { DepthOperationIntent, DepthOperationStep, SparseDepth } from './operations';
 import { readRemoteDirectory, readRemoteNode, withRemoteAuthScope } from './remoteBrowse';
-import { runOrThrowWithRunner, runStream, urlWithPeg, type RunOptions } from './svnCli';
+import { runOrThrowWithRunner, runStream, stripCredentialOptions, urlWithPeg, type RunOptions } from './svnCli';
 import { escapePeg } from './workspace';
 
 export const sparseDepths = ['exclude', 'empty', 'files', 'immediates', 'infinity'] as const;
@@ -136,7 +136,7 @@ export async function readLocalSparseNodes(
 ): Promise<Map<string, SparseNode>> {
   let xml: string;
   try {
-    xml = await queryXml(svn, ['info', '--xml', '--depth', level, '--', escapePeg(path)], options);
+    xml = await queryXml(svn, ['info', '--xml', '--depth', level, '--', escapePeg(path)], stripCredentialOptions(options));
   } catch (error) {
     if (error instanceof SvnError && /\bW155010\b/.test(error.stderr) &&
         /\bE200009\b/.test(error.stderr) && !await exists(path)) return new Map();
@@ -195,7 +195,8 @@ export async function readSparseListing(
 async function inspectProtection(svn: string, root: SparseNode, local: Map<string, SparseNode>, options: RunOptions): Promise<Set<string>> {
   const protectedPaths = new Set<string>();
   const target = escapePeg(root.path);
-  const status = parseXml(await queryXml(svn, ['status', '--xml', '--no-ignore', '--ignore-externals', '--', target], options), 'status');
+  const localOptions = stripCredentialOptions(options);
+  const status = parseXml(await queryXml(svn, ['status', '--xml', '--no-ignore', '--ignore-externals', '--', target], localOptions), 'status');
   const readTargets = objects(status.target);
   if (readTargets.length !== 1 || absoluteNodePath(text(readTargets[0]['@path']), options) !== root.path) {
     throw new Error('SVN 状态未覆盖需要核实的范围：' + root.path);
@@ -211,7 +212,7 @@ async function inspectProtection(svn: string, root: SparseNode, local: Map<strin
           wcStatus['@tree-conflicted'] === 'true' || wcStatus['@wc-locked'] === 'true') protectedPaths.add(path);
     }
   }
-  const props = parseXml(await queryXml(svn, ['propget', '--xml', '-R', 'svn:externals', '--', target], options), 'properties');
+  const props = parseXml(await queryXml(svn, ['propget', '--xml', '-R', 'svn:externals', '--', target], localOptions), 'properties');
   for (const entry of objects(props.target)) {
     const path = absoluteNodePath(text(entry['@path']), options);
     requireInside(root.path, path);

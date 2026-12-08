@@ -37,7 +37,8 @@ import {
   type OperationRecord,
   type OperationStore,
 } from '../src/core/operations';
-import { runOrThrow, type AuthCredentials, type RunOptions, type RunResult } from '../src/core/svnCli';
+import { authScopeOfUrl, runOrThrow, type AuthCredentials, type RunOptions, type RunResult } from '../src/core/svnCli';
+import { clearSessionCredentials, hasCachedCredentials, setCachedCredentials } from '../src/host/auth';
 import { cleanupOrphanSnapshots } from '../src/host/orphanSnapshots';
 import { readDraft, setDraftStorage, type CheckoutFormDraft } from '../src/host/panel/drafts';
 import { cancelCheckoutTask } from '../src/host/panel/checkoutTask';
@@ -653,6 +654,44 @@ describe('执行期认证（§4.3 ② 四态）', () => {
     expect(outcome.result.kind).toBe('failed');
     expect(prompt).not.toHaveBeenCalled();
     expect(await registry.loadAllRecords()).toHaveLength(0);
+  });
+
+  it('预注入会话缓存失效：先清缓存，自愈弹窗后仍经过 svn ls 四态防合并守卫', async () => {
+    const scope = authScopeOfUrl(AUTH_TARGET)!;
+    const staleCreds = { username: 'alice', password: 'stale-password' };
+    setCachedCredentials(scope, staleCreds);
+    const prompt = vi.fn(async (): Promise<AuthCredentials> => ({ username: 'alice', password: 'new-password' }));
+
+    mockRun(async (args, options) => {
+      if (args[0] === 'ls' && args[1] === '--non-interactive') {
+        // 目标已存在 → 四态守卫返回空值拒绝静默合并。
+        return okRun('');
+      }
+      if (args[0] === 'import') {
+        expect(options.authScope).toEqual(scope);
+        expect(options.getCachedCredentials?.(scope)).toEqual(staleCreds);
+        options.onCredentialsRejected?.(scope, staleCreds);
+        expect(hasCachedCredentials(scope)).toBe(false);
+        const cred = await options.getCredentials?.(scope);
+        expect(cred).toBeUndefined();
+        throw authError(args);
+      }
+      throw new Error(`未预期的命令: ${args.join(' ')}`);
+    });
+
+    try {
+      const outcome = await startImportTask(baseInput({ targetUrl: AUTH_TARGET, callbacks: { getCredentials: prompt } })).done;
+      expect(outcome.outcome).toBe('finished');
+      if (outcome.outcome !== 'finished') {
+        return;
+      }
+      expect(outcome.result.kind).toBe('failed');
+      expect(outcome.result.detail).toContain('远端目标已存在');
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(hasCachedCredentials(scope)).toBe(false);
+    } finally {
+      clearSessionCredentials();
+    }
   });
 });
 

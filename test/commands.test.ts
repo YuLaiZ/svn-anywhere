@@ -87,7 +87,10 @@ vi.mock('vscode', () => ({
   },
 }));
 
+import { authScopeOfUrl } from '../src/core/svnCli';
 import { SvnError, tailText } from '../src/core/errors';
+import { hasCachedCredentials, resetAuthCache, setCachedCredentials } from '../src/host/auth';
+import { commandClearSessionCredentials } from '../src/host/commands/clearSessionCredentials';
 import { resetOutputState, disposeOutputChannel, getOutputChannel } from '../src/host/output';
 import { registerCommand, showCommandError } from '../src/host/commands/registry';
 import { registerAllCommands } from '../src/host/commands';
@@ -363,7 +366,7 @@ describe('registerAllCommands 二次激活', () => {
     registerShowHistoryCommand(firstContext);
     registerScanConflictsCommand(firstContext);
     registerEditorCommands(firstContext);
-    expect(vscodeMock.registered).toHaveLength(30);
+    expect(vscodeMock.registered).toHaveLength(32);
     const firstHandles = vscodeMock.registered.map((r) => r.disposable);
 
     const secondContext = { subscriptions: [], globalState } as unknown as vscode.ExtensionContext;
@@ -373,8 +376,8 @@ describe('registerAllCommands 二次激活', () => {
     registerScanConflictsCommand(secondContext);
     registerEditorCommands(secondContext);
     expect(firstHandles.every((d) => d.disposed)).toBe(true);
-    expect(vscodeMock.registered).toHaveLength(60);
-    expect(vscodeMock.activeCommandIds.size).toBe(30);
+    expect(vscodeMock.registered).toHaveLength(64);
+    expect(vscodeMock.activeCommandIds.size).toBe(32);
   });
 });
 
@@ -407,5 +410,22 @@ describe('P6 历史入口的日志频道', () => {
     const history = getOutputChannel('history') as unknown as { lines: string[] } | undefined;
     expect(history?.lines.join('\n')).toContain('history 频道失败');
     expect(vscodeMock.channels.map((channel) => channel.title)).not.toContain(strings.output.titleBrowse);
+  });
+});
+
+describe('commandClearSessionCredentials', () => {
+  it('清空会话内存凭据缓存并弹出中文确认提示', () => {
+    resetAuthCache();
+    try {
+      const scope = authScopeOfUrl('https://svn.example.com/repo')!;
+      setCachedCredentials(scope, { username: 'alice', password: 'secret' });
+      expect(hasCachedCredentials(scope)).toBe(true);
+
+      commandClearSessionCredentials();
+      expect(hasCachedCredentials(scope)).toBe(false);
+      expect(vscodeMock.information).toEqual([strings.auth.sessionCredentialsCleared]);
+    } finally {
+      resetAuthCache();
+    }
   });
 });

@@ -4,7 +4,7 @@
  */
 import * as vscode from 'vscode';
 import { buildRelocateArgs, readRepositoryUrl } from '../../core/relocate';
-import { runOrThrow } from '../../core/svnCli';
+import { authScopeOfUrl, runOrThrow } from '../../core/svnCli';
 import { SvnError } from '../../core/errors';
 import { escapePeg } from '../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../config';
@@ -12,7 +12,7 @@ import { format, strings } from '../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../output';
 import { resolveWorkingCopyTarget } from './target';
 import { confirmModal } from '../ui/confirm';
-import { promptForCredentials } from '../auth';
+import { authRunOptions } from '../auth';
 import { beginDailyWrite, executeRecordedWrite } from './dailyCommon';
 
 export async function commandRelocate(uri?: vscode.Uri): Promise<void> {
@@ -67,9 +67,10 @@ export async function commandRelocate(uri?: vscode.Uri): Promise<void> {
         cancellable: false,
       },
       async () => {
+        const scope = authScopeOfUrl(trimmedUrl);
         const result = await runOrThrow(svnPath, args, {
           ...runOptions,
-          getCredentials: promptForCredentials,
+          ...authRunOptions(scope, undefined, 'other'),
           onExit: logCommand(svnPath, args, target.wcRoot),
           // 重试命令回显到输出频道（logCommand 内置脱敏，密码不外泄）。
           onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, target.wcRoot),

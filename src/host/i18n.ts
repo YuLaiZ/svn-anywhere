@@ -43,6 +43,8 @@ export const strings = {
     move: '移动',
     revealInFinder: '在 Finder 中显示',
     showRemoteInfo: '远端信息',
+    /** 一键复制 SVN 地址：读取本地节点 URL 并解码后直接写入剪贴板。 */
+    copyRemoteUrl: '复制 SVN 地址',
     checkout: '检出',
     importLocal: '导入本地目录',
     /** 磁盘治理（P4）：与「清理」（svn cleanup 语义，3_update 组）明确区分——不单用「清理」字样。 */
@@ -65,6 +67,8 @@ export const strings = {
     exportDirectory: '导出目录',
     /** 测试凭据：对目标 URL 执行一次只读探活，验证当前凭据环境。 */
     testCredentials: '测试凭据',
+    /** 清除本次会话凭据：清空内存凭据缓存，不影响 ~/.subversion/auth。 */
+    clearSessionCredentials: '清除本次会话凭据',
     /** 编辑属性：查看、新增、修改与删除所选文件或目录的 SVN 属性。 */
     editProperties: '编辑属性',
     /** 锁定信息：查看文件或目录直属文件的版本库锁，加锁、解锁、夺锁与强制解锁。 */
@@ -267,7 +271,7 @@ export const strings = {
     probeConnection: '无法连接或响应超时',
   },
   remoteInfo: {
-    pickPlaceholder: '选择信息项；选中含 URL 或路径的条目即复制原始值',
+    pickPlaceholder: '选择信息项；选中含 URL 或路径的条目即复制可读地址',
     labelLocalPath: '本地路径',
     labelNodeUrl: '节点 URL',
     labelRootUrl: '仓库根 URL',
@@ -277,8 +281,11 @@ export const strings = {
     pegHint: '路径含 @：直接用于命令行时须在末尾补 @',
     unavailableDetail: '不可用',
     unavailableNotice: '{label} 不可用：svn info 未返回该字段。',
-    /** 回显与剪贴板内容一致，都用原始 URI（不二次解码）。 */
+    /** 回显与剪贴板内容一致，默认使用解码后的可读地址。 */
     copied: '已复制：{value}',
+    copiedUrl: '已复制 SVN 地址：{value}',
+    labelNodeUrlRaw: '复制原始编码 URL（%XX）',
+    rawUrlHint: '供脚本或终端使用',
     copyFailed: '复制到剪贴板失败：{message}',
     copyManualPrompt: '自动复制失败，请在下方输入框中手动选择并复制：',
     unversioned: '该路径未纳入版本控制，没有远端信息。',
@@ -360,7 +367,7 @@ export const strings = {
     metadataBannerMulti: '共 {count} 个目录正在补全可见片元数据；取消后保留已补全部分。',
     refreshHead: '刷新仓库（读取最新 HEAD）',
     refreshNode: '刷新',
-    copyUrl: '复制原始 URL',
+    copyUrl: '复制 URL',
     openFile: '打开远端文件',
     openFileTooLarge: '文件大小 {size} 超过 {limit} 的临时资源上限，未打开。',
     openHistory: '查看变更日志',
@@ -381,7 +388,7 @@ export const strings = {
     snapshotBadge: '浏览 revision r{revision}',
     rootLabel: '仓库根',
     refreshAuth: '重新读取',
-    copyUrlDone: '已复制原始 URL：{url}',
+    copyUrlDone: '已复制 URL：{url}',
     urlCopiedLog: '已复制节点 URL：{url}',
     metadataProgressLine: '元数据补全中：已补全 {completed} / {total}',
     selectedSummary: '已选择：{name}',
@@ -1043,6 +1050,8 @@ export const strings = {
   auth: {
     usernamePrompt: 'SVN 认证失败，请输入用户名',
     passwordPrompt: '请输入密码（仅本次内存使用，不会保存）',
+    usingCachedCredentials: '使用本次会话缓存凭据（用户：{username}）',
+    sessionCredentialsCleared: '已清除本次会话的 SVN 内存凭据缓存（不影响 ~/.subversion/auth）。',
   },
   importTask: {
     snapshotDirMissing: '快照存储目录未配置，无法保存导入快照',

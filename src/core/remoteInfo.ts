@@ -7,11 +7,11 @@
  * 可构造（展示与复制不因个别字段缺失而整体失败）。因此这里对同一条
  * `svn info` 文本输出做可选字段的宽松解析，每个字段独立成功/缺失。
  *
- * 展示口径：svn 输出的 URL 保持原始编码形态（%XX），复制与「已复制」
- * 回显都必须用原始值（两处一致，不二次解码）；QuickPick 展示值才做
- * 逐段解码——每段连续 %XX 各解码一次（不用 decodeURI：%23/%40 等
- * 保留编码不会被它解码，@、# 仍不可读），解码后控制字符重新转义回
- * %XX，解码失败的段原样保留。
+ * 展示与复制口径：svn 输出的 URL 保持原始编码形态（%XX）；`displayDecoded`
+ * 按连续 %XX 分段执行逐段解码（不用 decodeURI：%23/%40 等保留编码不会被
+ * 它解码，@、# 仍不可读），解码后控制字符重新转义回 %XX，解码失败的段原样
+ * 保留。QuickPick 与一键复制默认写入解码后的可读地址 `display`，同时在
+ * QuickPick 存在编码差异时保留次要项供复制原始编码 `raw`。
  */
 import { SvnError, extractSvnErrorCodes } from './errors';
 import { runOrThrow, type RunOptions } from './svnCli';
@@ -26,12 +26,12 @@ export type RemoteInfoKind = 'nodeUrl' | 'rootUrl' | 'uuid' | 'relativePath';
 /** 读取失败分类：未版本控制 / svn 可执行缺失 / 其他失败。 */
 export type RemoteInfoFailureReason = 'unversioned' | 'svnMissing' | 'failed';
 
-/** 单个信息条目：原始值（复制与命令行使用）与展示值（解码可读）。 */
+/** 单个信息条目：原始值（命令行与次要复制使用）与展示值（解码可读与默认复制）。 */
 export interface RemoteInfoEntry {
   kind: RemoteInfoKind;
-  /** svn 输出的原始字符串：进剪贴板与「已复制」回显，原样不二次解码。 */
+  /** svn 输出的原始字符串：供命令行、脚本使用或在需要原始 %XX 时次要复制。 */
   raw: string;
-  /** 逐段解码后的展示值：中文、空格、@、# 可读，控制字符保持转义。 */
+  /** 逐段解码后的展示与默认复制值：中文、空格、@、# 可读，控制字符保持转义。 */
   display: string;
   /** 展示值含 @ 时为 true：该值作为命令行参数会被 svn 当 peg 语法解析。 */
   needsPegHint: boolean;
@@ -43,9 +43,9 @@ export type RemoteInfoReadResult =
   | { ok: false; reason: RemoteInfoFailureReason; message: string; error: SvnError };
 
 /**
- * 展示值解码：对每段连续 %XX 做一次 decodeURIComponent，解码结果中的
- * 控制字符（\u0000-\u001f、\u007f）重新 encodeURIComponent 转义（复制值
- * 仍是原始形态，这里只为展示可读）；某段解码失败（无效 UTF-8 序列等）
+ * URL 可读解码：对每段连续 %XX 做一次 decodeURIComponent，解码结果中的
+ * 控制字符（\u0000-\u001f、\u007f）重新 encodeURIComponent 转义（既用于
+ * 界面展示也用于默认剪贴板复制）；某段解码失败（无效 UTF-8 序列等）
  * 该段原样保留。
  */
 export function displayDecoded(value: string): string {

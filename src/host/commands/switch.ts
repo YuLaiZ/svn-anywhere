@@ -28,7 +28,7 @@ import {
   reviewSwitch,
 } from '../../core/switching';
 import { authScopeOfUrl, runWithAuthRetry, type RunOptions } from '../../core/svnCli';
-import { credentialProvider } from '../auth';
+import { authRunOptions } from '../auth';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine } from '../output';
@@ -203,15 +203,11 @@ export async function commandSwitchWorkingCopy(uri?: vscode.Uri): Promise<void> 
  * （file 等协议无 scope，不注入凭据框），补录重试命令行回显到 merge 频道。
  */
 function remoteRunOptions(svnPath: string, url: string): RunOptions {
-  const options: RunOptions = {
+  const scope = authScopeOfUrl(url);
+  return {
     timeoutMs: readTimeoutMs(),
     ...decodingRunOptions('merge'),
+    ...authRunOptions(scope, undefined, 'merge'),
     onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'merge'),
   };
-  const scope = authScopeOfUrl(url);
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope);
-  }
-  return options;
 }

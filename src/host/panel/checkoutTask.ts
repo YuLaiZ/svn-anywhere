@@ -42,8 +42,9 @@ import {
   type BeginResult,
   type OperationRecord,
 } from '../../core/operations';
-import { runOrThrow, type AuthCredentials, type RunOptions } from '../../core/svnCli';
+import { authScopeOfUrl, runOrThrow, type AuthCredentials, type AuthScope, type RunOptions } from '../../core/svnCli';
 import { findWorkingCopy } from '../../core/workspace';
+import { authRunOptions } from '../auth';
 import { readSvnPath } from '../config';
 import { createLineBuffer, decodingRunOptions, logCommand } from '../output';
 import { beginReadonlyVerify, clearReadonlyVerify, writeSessionResult } from '../sessionResults';
@@ -258,7 +259,7 @@ export interface CheckoutTaskCallbacks {
    * 执行期认证补录弹窗（宿主注入；仅 http/https/svn 会接到调用——
    * svn+ssh/file 不注入）。检出回调内先做目标半成品边界判定。
    */
-  getCredentials?: () => Promise<AuthCredentials | undefined>;
+  getCredentials?: (scope?: AuthScope, signal?: AbortSignal) => Promise<AuthCredentials | undefined>;
   /** 检出重查通过、紧邻写命令发出前清除面板 conn.identity（身份归面板持有）。 */
   onIdentityConsumed?: () => void;
   /** 流式进度（条目计数与当前文件名）；渲染节流由面板完成。 */
@@ -532,7 +533,14 @@ async function runCheckoutFlow(
     );
     // 执行期认证注入按 scheme 分支（§4.3）：svn+ssh/file 不注入；http/https/
     // svn 注入并在回调内做半成品边界判定（目标已写入即放弃补录与重试）。
-    const getCredentials = checkoutCredentialProvider(input.url, input.targetDir, task.extra.callbacks);
+    const scope = authScopeOfUrl(input.url);
+    const getCredentials = checkoutCredentialProvider(
+      input.url,
+      input.targetDir,
+      task.extra.callbacks,
+      scope,
+      task.abortController.signal,
+    );
     const outputBuffer = createLineBuffer(undefined, 'checkout');
     const runOptions: RunOptions = {
       timeoutMs: 0,
@@ -543,7 +551,9 @@ async function runCheckoutFlow(
       onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, undefined, 'checkout'),
       ...decodingRunOptions('checkout'),
     };
-    if (getCredentials) {
+    if (scope) {
+      Object.assign(runOptions, authRunOptions(scope, task.abortController.signal, 'checkout'), { getCredentials });
+    } else if (getCredentials) {
       runOptions.getCredentials = getCredentials;
     }
     // 进程已 spawn 即视为命令已发出（§2.1 映射表）：task 与记录转 running。
@@ -619,12 +629,14 @@ function checkoutCredentialProvider(
   url: string,
   targetDir: string,
   callbacks: CheckoutTaskCallbacks,
-): (() => Promise<AuthCredentials | undefined>) | undefined {
+  defaultScope?: AuthScope,
+  signal?: AbortSignal,
+): ((scope?: AuthScope) => Promise<AuthCredentials | undefined>) | undefined {
   if (!schemeAcceptsCredentials(url) || !callbacks.getCredentials) {
     return undefined;
   }
   const prompt = callbacks.getCredentials;
-  return async () => (targetVirginForCredentialRetry(targetDir) ? prompt() : undefined);
+  return async (requested?: AuthScope) => (targetVirginForCredentialRetry(targetDir) ? prompt(requested ?? defaultScope, signal) : undefined);
 }
 
 /* ---------------------------------------------------------------------------
@@ -744,8 +756,16 @@ async function runResumeFlow(task: CheckoutTask, input: ResumeCheckoutTaskInput,
       onExit: logCommand(svnPath, updateArgs, undefined, 'checkout'),
       onCredentialRetry: (retryArgs) => logCommand(svnPath, retryArgs, undefined, 'checkout'),
     };
-    if (schemeAcceptsCredentials(input.url) && task.extra.callbacks.getCredentials) {
-      updateOptions.getCredentials = task.extra.callbacks.getCredentials;
+    const resumeScope = authScopeOfUrl(input.url);
+    const resumePrompt = task.extra.callbacks.getCredentials;
+    if (resumeScope) {
+      Object.assign(updateOptions, authRunOptions(resumeScope, task.abortController.signal, 'checkout'), {
+        getCredentials: resumePrompt
+          ? (requested?: AuthScope) => resumePrompt(requested ?? resumeScope, task.abortController.signal)
+          : undefined,
+      });
+    } else if (schemeAcceptsCredentials(input.url) && resumePrompt) {
+      updateOptions.getCredentials = resumePrompt;
     }
     // 命令发出（cleanup 先行）→ task 转 running；记录已由 beginResume 转
     // running，不重复 markPhase（§2.1 续检例外）。

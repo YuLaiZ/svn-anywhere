@@ -41,7 +41,7 @@ import { readSwitchTarget, isConflictEntry } from '../../../core/switching';
 import { runOrThrow, runWithAuthRetry, authScopeOfUrl, type RunOptions } from '../../../core/svnCli';
 import { runStatus } from '../../../core/status';
 import { escapePeg } from '../../../core/workspace';
-import { credentialProvider } from '../../auth';
+import { authRunOptions } from '../../auth';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, sanitize, showOutput } from '../../output';
@@ -158,18 +158,14 @@ function identityRunOptions(cwd: string): RunOptions & {
  * （file 等协议无 scope，不注入凭据框），补录重试命令行回显到 merge 频道。
  */
 function remoteRunOptions(svnPath: string, url: string, signal: AbortSignal): RunOptions {
-  const options: RunOptions = {
+  const scope = authScopeOfUrl(url);
+  return {
     timeoutMs: readTimeoutMs(),
     signal,
     ...decodingRunOptions('merge'),
+    ...authRunOptions(scope, signal, 'merge'),
     onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'merge'),
   };
-  const scope = authScopeOfUrl(url);
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope, signal);
-  }
-  return options;
 }
 
 function pushRender(): void {
@@ -453,14 +449,14 @@ function errorText(err: unknown): string {
 
 /** 合并命令的凭据补录选项（预览/复核/执行按来源 URL 注入）。 */
 function credentialOptions(sourceUrl: string, svnPath: string, signal: AbortSignal): RunOptions {
-  const options: RunOptions = {};
   const scope = authScopeOfUrl(sourceUrl);
-  if (scope !== undefined) {
-    options.authScope = scope;
-    options.getCredentials = credentialProvider(scope, signal);
-    options.onCredentialRetry = (args) => logCommand(svnPath, args, undefined, 'merge');
+  if (scope === undefined) {
+    return {};
   }
-  return options;
+  return {
+    ...authRunOptions(scope, signal, 'merge'),
+    onCredentialRetry: (args) => logCommand(svnPath, args, undefined, 'merge'),
+  };
 }
 
 /* ------------------------------ 确认与执行 ------------------------------ */

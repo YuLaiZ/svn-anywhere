@@ -37,6 +37,7 @@ import {
   runOrThrow,
   runOrThrowWithRunner,
   runStream,
+  stripCredentialOptions,
   urlWithPeg,
   Utf8StreamDecoder,
   type RunOptions,
@@ -220,10 +221,16 @@ export function withRemoteAuthScope(url: string, options: RunOptions): RunOption
   }
   const scope = authScopeOfUrl(url);
   if (scope === undefined) {
-    if (options.getCredentials === undefined) {
+    if (
+      options.getCredentials === undefined &&
+      options.getCachedCredentials === undefined &&
+      options.onCredentialsAccepted === undefined &&
+      options.onCredentialsRejected === undefined &&
+      options.onCachedCredentialsUsed === undefined
+    ) {
       return options;
     }
-    return { ...options, getCredentials: undefined };
+    return stripCredentialOptions(options);
   }
   return { ...options, authScope: scope };
 }

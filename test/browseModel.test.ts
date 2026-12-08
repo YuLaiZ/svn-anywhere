@@ -902,7 +902,7 @@ describe('文案与格式化', () => {
   it('browseText 输出 i18n.browsePanel 文案并填充占位（缺失键回落默认中文）', () => {
     expect(browseText('panelTitle')).toBe('仓库浏览');
     expect(browseText('snapshotBadge', { revision: '7' })).toBe('浏览 revision r7');
-    expect(browseText('copyUrlDone', { url: 'https://h/repo' })).toBe('已复制原始 URL：https://h/repo');
+    expect(browseText('copyUrlDone', { url: 'https://h/repo' })).toBe('已复制 URL：https://h/repo');
   });
 
   it('阈值与首批常量符合定案（5,000 / 40）', () => {
