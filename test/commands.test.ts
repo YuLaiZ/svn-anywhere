@@ -3,14 +3,14 @@
  * 覆盖目标解析的来源回退与取消、工作副本提示、统一错误收口、
  * 以及同一实例二次注册命令的句柄释放。
  */
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, symlinkSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as vscode from 'vscode';
 
 const vscodeMock = vi.hoisted(() => ({
-  channels: [] as Array<{ title: string; lines: string[]; shown: number; appendLine: (l: string) => void; show: () => void; dispose: () => void }>,
+  channels: [] as Array<{ title: string; lines: string[]; shows: boolean[]; appendLine: (l: string) => void; show: (preserveFocus: boolean) => void; dispose: () => void }>,
   information: [] as string[],
   warning: [] as string[],
   error: [] as Array<unknown[]>,
@@ -29,12 +29,12 @@ vi.mock('vscode', () => ({
       const ch = {
         title,
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         appendLine(line: string) {
           ch.lines.push(line);
         },
-        show() {
-          ch.shown += 1;
+        show(preserveFocus: boolean) {
+          ch.shows.push(preserveFocus);
         },
         dispose() {},
       };
@@ -87,29 +87,34 @@ vi.mock('vscode', () => ({
   },
 }));
 
+vi.mock('../src/core/svnCli', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/svnCli')>(),
+  run: vi.fn(async () => ({ stdout: 'svn, version 1.14.5', stderr: '', exitCode: 0 })),
+}));
+
 import { authScopeOfUrl } from '../src/core/svnCli';
 import { SvnError, tailText } from '../src/core/errors';
 import { hasCachedCredentials, resetAuthCache, setCachedCredentials } from '../src/host/auth';
 import { commandClearSessionCredentials } from '../src/host/commands/clearSessionCredentials';
 import { resetOutputState, disposeOutputChannel, getOutputChannel } from '../src/host/output';
 import { registerCommand, showCommandError } from '../src/host/commands/registry';
-import { registerAllCommands } from '../src/host/commands';
+import { activate, deactivate } from '../src/extension';
 import {
   disposeBrowseRepositoryCommandForTest,
-  registerBrowseRepositoryCommand,
+  setBrowsePanelOpener,
+  setHistoryHandoffHandler,
 } from '../src/host/commands/browse';
 import {
   disposeScanConflictsCommandForTest,
-  registerScanConflictsCommand,
+  setConflictPanelOpener,
 } from '../src/host/commands/conflicts';
 import {
   disposeEditorCommandsForTest,
-  registerEditorCommands,
 } from '../src/host/commands/editor';
 import {
   disposeShowHistoryCommandForTest,
   openHistoryTarget,
-  registerShowHistoryCommand,
+  setHistoryPanelOpener,
 } from '../src/host/commands/history';
 import { resolveBatchTargetGroups, resolveWorkingCopyTarget } from '../src/host/commands/target';
 import { strings } from '../src/host/i18n';
@@ -287,7 +292,7 @@ describe('registerCommand 统一错误处理', () => {
     const lines = channelLines().join('\n');
     expect(lines).toContain('svn: E170001: 认证失败');
     expect(lines).toContain('附加上下文行');
-    expect(vscodeMock.channels.at(-1)?.shown).toBeGreaterThanOrEqual(1);
+    expect(vscodeMock.channels.at(-1)?.shows).toEqual([true]);
   });
 
   it('超长 stderr：频道只写一次完整 stderr，弹窗摘要为首行截短版', async () => {
@@ -314,11 +319,11 @@ describe('registerCommand 统一错误处理', () => {
   });
 
   it('点击「显示输出」按钮后聚焦输出频道', async () => {
-    vscodeMock.errorMessageResult = strings.error.buttonShowOutput;
+    vscodeMock.errorMessageResult = '显示输出';
     showCommandError(new SvnError({ message: 'svn: E155007: 出错', command: ['info'], code: 'E155007' }));
     await flushAsync();
-    expect(vscodeMock.error).toHaveLength(1);
-    expect(vscodeMock.channels.at(-1)?.shown).toBe(2);
+    expect(vscodeMock.error).toEqual([['svn: E155007: 出错', '显示输出']]);
+    expect(vscodeMock.channels.at(-1)?.shows).toEqual([true, false]);
   });
 
   it('showOutputOnError 关闭时：只弹摘要，不自动切输出面板', async () => {
@@ -326,7 +331,7 @@ describe('registerCommand 统一错误处理', () => {
     showCommandError(new SvnError({ message: 'svn: E155007: 出错', command: ['info'], code: 'E155007' }));
     await flushAsync();
     expect(vscodeMock.error).toHaveLength(1);
-    expect(vscodeMock.channels.at(-1)?.shown).toBe(0);
+    expect(vscodeMock.channels.at(-1)?.shows).toEqual([]);
   });
 
   it('输出频道已 dispose：错误处理不抛错，不重建频道，错误框仍弹出', async () => {
@@ -347,37 +352,36 @@ describe('registerCommand 统一错误处理', () => {
   });
 });
 
-describe('registerAllCommands 二次激活', () => {
-  it('同一实例二次注册：先释放上次句柄再重新注册，不触发重复 ID 报错', async () => {
+describe('扩展激活与命令注册', () => {
+  it('实际注册的命令与清单完全一致，二次激活释放旧命令句柄', async () => {
+    const manifest = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
+      contributes: { commands: Array<{ command: string }> };
+    };
+    const expectedIds = manifest.contributes.commands.map(({ command }) => command).sort();
     const globalState = {
       get: (_key: string, defaultValue?: unknown) => defaultValue,
       update: async () => undefined,
     };
-    // registerAllCommands 已 async 化（首载折算 + 孤儿快照清理先于命令注册）：
-    // 必须 await 后断言，同步断言会拿到未完成的注册计数。
-    // M4 阶段 2：命令数 17→18——browseRepository 由 extension.activate 在
-    // registerAllCommands 之后经独立句柄接线（同一注册序列在本用例中复现）。
-    // M4 阶段 3：命令数 18→19——showHistory 与 browseRepository 同模式。
-    // M4 阶段 4：命令数 19→21——toggleQuickDiff/toggleInlineBlame 同模式。
-    // M4 阶段 5：命令数 21→22——scanConflicts 同模式。
     const firstContext = { subscriptions: [], globalState } as unknown as vscode.ExtensionContext;
-    await registerAllCommands(firstContext);
-    registerBrowseRepositoryCommand(firstContext);
-    registerShowHistoryCommand(firstContext);
-    registerScanConflictsCommand(firstContext);
-    registerEditorCommands(firstContext);
-    expect(vscodeMock.registered).toHaveLength(32);
-    const firstHandles = vscodeMock.registered.map((r) => r.disposable);
+    try {
+      await activate(firstContext);
+      expect(vscodeMock.registered).toHaveLength(expectedIds.length);
+      expect(vscodeMock.registered.map(({ id }) => id).sort()).toEqual(expectedIds);
+      expect([...vscodeMock.activeCommandIds].sort()).toEqual(expectedIds);
+      const firstHandles = vscodeMock.registered.map((entry) => entry.disposable);
 
-    const secondContext = { subscriptions: [], globalState } as unknown as vscode.ExtensionContext;
-    await expect(registerAllCommands(secondContext)).resolves.toBeUndefined();
-    registerBrowseRepositoryCommand(secondContext);
-    registerShowHistoryCommand(secondContext);
-    registerScanConflictsCommand(secondContext);
-    registerEditorCommands(secondContext);
-    expect(firstHandles.every((d) => d.disposed)).toBe(true);
-    expect(vscodeMock.registered).toHaveLength(64);
-    expect(vscodeMock.activeCommandIds.size).toBe(32);
+      const secondContext = { subscriptions: [], globalState } as unknown as vscode.ExtensionContext;
+      await activate(secondContext);
+      expect(firstHandles.every((handle) => handle.disposed)).toBe(true);
+      expect(vscodeMock.registered).toHaveLength(expectedIds.length * 2);
+      expect([...vscodeMock.activeCommandIds].sort()).toEqual(expectedIds);
+    } finally {
+      deactivate();
+      setHistoryPanelOpener(undefined);
+      setBrowsePanelOpener(undefined);
+      setHistoryHandoffHandler(undefined);
+      setConflictPanelOpener(undefined);
+    }
   });
 });
 

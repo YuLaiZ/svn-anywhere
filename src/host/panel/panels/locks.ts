@@ -38,7 +38,7 @@ import { beginRecordedWrite, executeReviewedWrite } from '../../commands/reviewe
 import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logCommand, logExitCode, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logExitCode, showOutputOnError } from '../../output';
 import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import { createPanel, type PanelHandle } from '../host';
@@ -254,7 +254,7 @@ async function loadSession(sessionId: string): Promise<void> {
       s.phase = 'loadError';
       s.error = result.message;
       pushRender();
-      showOutput(false, 'lock');
+      showOutputOnError('lock');
       return;
     }
     s.phase = 'ready';
@@ -273,7 +273,7 @@ async function loadSession(sessionId: string): Promise<void> {
     s.phase = 'loadError';
     s.error = local.message;
     pushRender();
-    showOutput(false, 'lock');
+    showOutputOnError('lock');
     return;
   }
   const entry: LockFileEntry = {
@@ -520,7 +520,7 @@ async function dispatchLockAction(
       s.error = fresh.status === 'error' ? fresh.message : format(t.remoteGoneNote, {});
       s.errorKind = 'query';
       pushRenderFor(s, panel);
-      showOutput(false, 'lock');
+      showOutputOnError('lock');
       return;
     }
     if ((fresh.lock?.token ?? undefined) !== confirmedToken) {
@@ -555,7 +555,7 @@ async function dispatchLockAction(
     s.error = message;
     s.errorKind = 'query';
     pushRenderFor(s, panel);
-    showOutput(false, 'lock');
+    showOutputOnError('lock');
   };
   if (beforeLocal.status !== 'ok') {
     abortWithoutDispatch(beforeLocal.message);
@@ -654,7 +654,7 @@ async function dispatchLockAction(
       await reloadEntries(sessionId, s, panel);
     }
     pushRenderFor(s, panel);
-    showOutput(false, 'lock');
+    showOutputOnError('lock');
     return;
   }
   // 成功：重读远端锁与本地令牌并刷新。重读期间保持忙碌（动作目标依赖

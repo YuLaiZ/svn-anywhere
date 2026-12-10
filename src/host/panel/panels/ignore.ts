@@ -39,7 +39,7 @@ import { authScopeOfUrl, run } from '../../../core/svnCli';
 import { escapePeg } from '../../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logExitCode, logLine, showOutputOnError } from '../../output';
 import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import { resolveWorkingCopyTarget } from '../../commands/target';
@@ -579,7 +579,7 @@ async function saveIgnore(sessionId: string): Promise<boolean> {
         activeOperationId = undefined;
       }
       pushRenderFor(s, panel);
-      showOutput(false, 'commit');
+      showOutputOnError('commit');
       return false;
     }
     const target: PropertySnapshot = { rules: [...s.rules], exists: s.rules.length > 0 };
@@ -631,7 +631,7 @@ async function saveIgnore(sessionId: string): Promise<boolean> {
       activeOperationId = undefined;
     }
     pushRenderFor(s, panel);
-    showOutput(false, 'commit');
+    showOutputOnError('commit');
     return false;
   }
 }
@@ -688,7 +688,7 @@ async function submitIgnore(sessionId: string): Promise<void> {
     s.error = err instanceof Error ? err.message : String(err);
     s.errorKind = 'commit';
     pushRender();
-    showOutput(false, 'commit');
+    showOutputOnError('commit');
     return;
   }
   // 节点身份核对：URL/UUID 变化（switch/relocate）时不能沿用旧基线。
@@ -717,7 +717,7 @@ async function submitIgnore(sessionId: string): Promise<void> {
     s.error = strings.ignorePanel.externalDetail;
     s.errorKind = 'external';
     pushRender();
-    showOutput(false, 'commit');
+    showOutputOnError('commit');
     return;
   }
   if (!s.localModified) {
@@ -805,7 +805,7 @@ async function submitIgnore(sessionId: string): Promise<void> {
       s.operation = registry.writeRestriction(s.wcRoot) ?? s.operation;
       s.error = null;
       pushRenderFor(s, panel);
-      showOutput(false, 'commit');
+      showOutputOnError('commit');
       return;
     }
     await confirmCommitFailure(operationId, err, s, panel);
@@ -833,7 +833,7 @@ async function confirmCommitFailure(
   s.errorKind = 'commit';
   s.successVisible = true;
   pushRenderFor(s, panel);
-  showOutput(false, 'commit');
+  showOutputOnError('commit');
   void vscode.window.showErrorMessage(message.split('\n')[0]?.slice(0, 300) ?? message);
 }
 
@@ -983,7 +983,7 @@ async function blockCoordination(
   s.error = null;
   s.notice = reason;
   pushRender();
-  showOutput(false, 'commit');
+  showOutputOnError('commit');
 }
 
 /** 协调完成：BASE 已确认，工作值（含后续修改）保留为新的草稿基线。 */

@@ -44,7 +44,7 @@ import { escapePeg } from '../../../core/workspace';
 import { authRunOptions } from '../../auth';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logCommand, logExitCode, sanitize, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logExitCode, sanitize, showOutputOnError } from '../../output';
 import { openConflictTarget } from '../../commands/conflicts';
 import { nodeKindOf } from '../../commands/dailyCommon';
 import { beginRecordedWrite, executeReviewedWrite } from '../../commands/reviewedWrite';
@@ -270,7 +270,7 @@ async function reloadIdentity(sessionId: string): Promise<void> {
     }
     s.error = format(t.identityFailed, { message: err instanceof Error ? err.message : String(err) });
     pushRenderFor(s, panel);
-    showOutput(false, 'merge');
+    showOutputOnError('merge');
     return;
   }
   if (session !== s || !handle || handle.sessionId !== sessionId) {
@@ -440,7 +440,7 @@ function settlePreviewError(s: MergeSession, panel: PanelHandle, message: string
   s.phase = 'form';
   s.error = message;
   pushRenderFor(s, panel);
-  showOutput(false, 'merge');
+  showOutputOnError('merge');
 }
 
 function errorText(err: unknown): string {
@@ -581,7 +581,7 @@ async function dispatchConfirm(
       s.notice = t.canceledNotice;
     } else {
       s.error = format(t.identityFailed, { message: errorText(err) });
-      showOutput(false, 'merge');
+      showOutputOnError('merge');
     }
     pushRenderFor(s, panel);
     return;
@@ -602,7 +602,7 @@ async function dispatchConfirm(
     }
     s.error = t.targetMissingNow;
     pushRenderFor(s, panel);
-    showOutput(false, 'merge');
+    showOutputOnError('merge');
     return;
   }
 
@@ -623,7 +623,7 @@ async function dispatchConfirm(
       s.notice = t.canceledNotice;
     } else {
       s.error = errorText(err);
-      showOutput(false, 'merge');
+      showOutputOnError('merge');
     }
     pushRenderFor(s, panel);
     return;
@@ -637,13 +637,13 @@ async function dispatchConfirm(
     await settleUndispatched();
     if (rerun.exitCode !== 0) {
       s.error = tailText(rerun.stderr.trim() || `svn merge 退出码 ${rerun.exitCode}`);
+      showOutputOnError('merge');
     } else {
       // 结构不一致：展示新预览并要求重新确认，不自动再次执行。
       s.preview = { output: rerunOutput, stdout: sanitize(rerun.stdout), stale: false };
       s.notice = t.mismatchNotice;
     }
     pushRenderFor(s, panel);
-    showOutput(false, 'merge');
     return;
   }
 
@@ -689,7 +689,7 @@ async function dispatchConfirm(
     // 执行阶段面板已被关闭或目标已切换：失败由操作记录与输出频道承载，
     // 不再把频道抢到前台。
     if (session === s) {
-      showOutput(false, 'merge');
+      showOutputOnError('merge');
     }
     return;
   }
@@ -774,7 +774,7 @@ async function settleExecuted(
     s.restricted = getOperationRegistry().writeRestriction(s.wcRoot) !== undefined;
     s.error = format(t.reviewedFailed, { message: errorText(err) });
     pushRenderFor(s, panel);
-    showOutput(false, 'merge');
+    showOutputOnError('merge');
     return;
   }
   // 实际输出的各段范围取自实际 stdout 的解析；结论（冲突数、mergeinfo）以回读为准。

@@ -11,7 +11,7 @@ import { runStatus } from '../../core/status';
 import { runOrThrow } from '../../core/svnCli';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
-import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, showOutput } from '../output';
+import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, notifyWithOutput } from '../output';
 import { confirmModal } from '../ui/confirm';
 import { resolveWorkingCopyTarget } from './target';
 import { beginDailyWrite, executeRecordedWrite, nodeKindFor, targetRelOf } from './dailyCommon';
@@ -89,6 +89,5 @@ export async function commandDelete(uri?: vscode.Uri): Promise<void> {
       onExit: logCommand(svnPath, args, target.wcRoot),
     });
   });
-  void vscode.window.showInformationMessage(format(strings.deleteOp.done, { path: relPath }));
-  showOutput(false);
+  notifyWithOutput(format(strings.deleteOp.done, { path: relPath }));
 }

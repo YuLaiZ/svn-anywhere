@@ -5,6 +5,7 @@
 export const strings = {
   output: {
     title: 'SVN Anywhere',
+    viewButton: '查看输出',
     titleStatus: 'SVN Anywhere · 状态',
     titleUpdate: 'SVN Anywhere · 更新',
     titleCommit: 'SVN Anywhere · 提交',
@@ -30,6 +31,7 @@ export const strings = {
     showStatus: '显示状态',
     commit: '提交',
     update: '更新',
+    updateToRevision: '更新到指定版本…',
     editDepth: '深度编辑',
     recoverOperation: '查看与恢复未完成操作',
     refreshStatus: '刷新状态',
@@ -47,7 +49,7 @@ export const strings = {
     copyRemoteUrl: '复制 SVN 地址',
     checkout: '检出',
     importLocal: '导入本地目录',
-    /** 磁盘治理（P4）：与「清理」（svn cleanup 语义，3_update 组）明确区分——不单用「清理」字样。 */
+    /** 磁盘治理（P4）：与「清理」（svn cleanup 语义）明确区分——不单用「清理」字样。 */
     diskUsage: '磁盘治理',
     /** 浏览仓库（P5）：打开只读仓库浏览器（资源管理器节点或命令面板输入 URL）。 */
     browseRepository: '浏览仓库',
@@ -88,8 +90,6 @@ export const strings = {
     entryWithProps: '[{status}] {path}（属性修改）',
   },
   update: {
-    confirmTitle: '将更新以下路径：\n{target}',
-    confirmButton: '更新',
     revisionPrompt: '输入要更新到的 revision（正整数或 HEAD）',
     revisionInvalid: '版本号须为正整数或 HEAD，请重新输入。',
     progress: '正在更新 {target}…',
@@ -98,6 +98,7 @@ export const strings = {
     /** 多目标更新输出多段 revision 且互不相同时的汇总（全部相同仍用 done 单值）。 */
     doneRevisions: '更新完成，各目标最终 revision：{revisions}。',
     doneNoRevision: '更新完成。',
+    batchDone: '已更新 {count} 个工作副本。',
     conflicts: '更新完成，但有 {count} 个冲突需要先解决：{paths}',
     conflictsUnresolved: '更新输出报告了 {count} 个冲突，但未能定位冲突文件，请在输出面板确认。',
     openConflictButton: '打开冲突文件',
@@ -110,8 +111,6 @@ export const strings = {
   },
   cleanup: {
     progress: '正在清理 {target}…',
-    confirmTitle: '将对以下路径执行 svn cleanup（清理工作副本锁与未完成操作日志）：\n{target}',
-    confirmButton: '清理',
     done: '清理完成。',
   },
   add: {
@@ -470,7 +469,7 @@ export const strings = {
     showCount: '显示 {visible} / {total} 项',
     messageLabel: '提交说明',
     messageHelp: '输入本次提交说明，支持多行',
-    messagePolicyOptional: '允许留空；提交时会再次确认',
+    messagePolicyOptional: '允许留空；未填写说明将直接提交',
     messagePolicyRequired: '必填，不能为空白',
     refresh: '刷新',
     countsSelected: '已选 {selected} · 共 {total} 项',

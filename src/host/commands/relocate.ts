@@ -9,7 +9,7 @@ import { SvnError } from '../../core/errors';
 import { escapePeg } from '../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
-import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../output';
+import { decodingRunOptions, logCommand, logExitCode, logLine, notifyWithOutput, showOutputOnError } from '../output';
 import { resolveWorkingCopyTarget } from './target';
 import { confirmModal } from '../ui/confirm';
 import { authRunOptions } from '../auth';
@@ -85,7 +85,7 @@ export async function commandRelocate(uri?: vscode.Uri): Promise<void> {
     if (err instanceof SvnError && err.stderr) {
       logLine(err.stderr);
     }
-    showOutput(false);
+    showOutputOnError();
     void vscode.window.showWarningMessage(
       format(strings.relocate.failureHint, { message: message.split('\n')[0] ?? message }),
     );
@@ -93,6 +93,5 @@ export async function commandRelocate(uri?: vscode.Uri): Promise<void> {
   }
 
   logLine(strings.relocate.done);
-  showOutput(false);
-  void vscode.window.showInformationMessage(strings.relocate.done);
+  notifyWithOutput(strings.relocate.done);
 }

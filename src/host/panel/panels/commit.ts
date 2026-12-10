@@ -6,7 +6,7 @@
  * 路径映射、能力判断、范围确认与提交执行全部在这里。
  *
  * 提交口径（保留 M1 + 交互清单）：
- * - allowEmptyCommitMessage 开关、空说明二次确认；
+ * - allowEmptyCommitMessage 开关；
  * - missing 确认后先 svn delete --force 再提交，失败保留登记；
  * - 未版本控制勾选仅记录意图，确认提交才 add（目录 --depth empty，
  *   只登记勾选子项与必要父目录，忽略项不加入、链接不跟随）；
@@ -37,7 +37,7 @@ import {
   readTimeoutMs,
 } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logCommand, logExitCode, logLine, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logExitCode, logLine, showOutputOnError } from '../../output';
 import { authRunOptions } from '../../auth';
 import { confirmModal } from '../../ui/confirm';
 import {
@@ -1155,7 +1155,7 @@ function showErrorBanner(err: unknown): void {
   session.error = err instanceof Error ? err.message : String(err);
   session.phase = 'ready';
   pushRender();
-  showOutput(false, 'commit');
+  showOutputOnError('commit');
 }
 
 /* ------------------------------ 提交链路 ------------------------------ */
@@ -1188,31 +1188,13 @@ async function performCommit(sessionId: string): Promise<void> {
   // （模块级 activeOperationId 会随面板销毁被置空）。
   let operationId: string | undefined;
 
-  // 空说明口径（M1 保留）：开关关闭直接拒绝；开启时二次确认。
-  if (s.message.trim() === '') {
-    if (!s.allowEmpty) {
-      panel.toast('info', strings.commit.emptyMessageRejected);
-      return;
-    }
-    const again = await confirmModal(strings.commit.emptyMessageConfirm, strings.commit.continueButton);
-    if (!again) {
-      return;
-    }
+  if (!s.allowEmpty && s.message.trim() === '') {
+    panel.toast('info', strings.commit.emptyMessageRejected);
+    return;
   }
 
-  // 提交范围确认（含待添加、missing、隐藏项与目录时列出明细）。
-  const visible = visibleMetas(s);
-  const hidden = selected.filter((meta) => !visible.some((v) => v.path === meta.path)).length;
-  const hasUnversioned = selected.some((meta) => meta.group === 'unversioned');
-  const hasMissing = selected.some((meta) => meta.wcStatus === 'missing');
-  const hasDir = selected.some((meta) => meta.kind === 'dir');
-  if (hasUnversioned || hasMissing || hidden > 0 || hasDir) {
-    const review = buildReviewMessage(selected, hidden, hasUnversioned, hasMissing, hasDir);
-    const ok = await confirmModal(review, strings.commit.continueButton);
-    if (!ok) {
-      return; // 取消不 add、不 delete。
-    }
-  }
+  // 以用户提交时可见的行判定隐藏勾选项，以重读后的状态判定待登记删除。
+  const visiblePaths = new Set(visibleMetas(s).map((meta) => meta.path));
 
   s.phase = 'checking';
   s.error = null;
@@ -1248,6 +1230,21 @@ async function performCommit(sessionId: string): Promise<void> {
       s.phase = 'ready';
       pushRenderFor(s, panel);
       return;
+    }
+
+    const hidden = selected.filter((meta) => !visiblePaths.has(meta.path)).length;
+    const hasMissing = selected.some((meta) => meta.wcStatus === 'missing');
+    if (hasMissing || hidden > 0) {
+      const review = buildReviewMessage(selected, hidden, hasMissing);
+      const confirmed = await confirmModal(review, strings.commit.continueButton);
+      if (!handle || handle.sessionId !== sessionId) {
+        return;
+      }
+      if (!confirmed) {
+        s.phase = 'ready';
+        pushRenderFor(s, panel);
+        return;
+      }
     }
 
     // 提交前远端检查与冲突阻止（M1 口径）。
@@ -1326,7 +1323,7 @@ async function performCommit(sessionId: string): Promise<void> {
             session.errorKind = 'add';
             pushRender();
           }
-          showOutput(false, 'commit');
+          showOutputOnError('commit');
           return;
         }
       }
@@ -1425,7 +1422,7 @@ async function performCommit(sessionId: string): Promise<void> {
         s.result = { kind: 'partial', revisions, committedIds: committed.map((path) => path) };
       }
       pushRenderFor(s, panel);
-      showOutput(false, 'commit');
+      showOutputOnError('commit');
       return;
     }
 
@@ -1440,7 +1437,7 @@ async function performCommit(sessionId: string): Promise<void> {
       const failureText = failure instanceof Error ? failure.message : String(failure);
       s.error = failureText;
       pushRenderFor(s, panel);
-      showOutput(false, 'commit');
+      showOutputOnError('commit');
       void vscode.window.showErrorMessage(errorFirstLine(failureText));
       return;
     }
@@ -1491,7 +1488,7 @@ async function performCommit(sessionId: string): Promise<void> {
     const failureText = err instanceof Error ? err.message : String(err);
     s.error = failureText;
     pushRenderFor(s, panel);
-    showOutput(false, 'commit');
+    showOutputOnError('commit');
     if (s.phase !== 'unknown') {
       void vscode.window.showErrorMessage(errorFirstLine(failureText));
     }
@@ -1553,7 +1550,6 @@ async function finishCommitRefresh(
         pushRender();
       }
     }
-    showOutput(false, 'commit');
     if (keepResult) {
       const revisions = (keepResult.revisions ?? []).map((revision) => `r${revision}`).join('、');
       void vscode.window.showInformationMessage(
@@ -1567,7 +1563,7 @@ async function finishCommitRefresh(
     s.phase = 'stale';
     s.error = err instanceof Error ? err.message : String(err);
     pushRenderFor(s, panel);
-    showOutput(false, 'commit');
+    showOutputOnError('commit');
     // 提交本身已成功：即使刷新失败也要回显 revision，不把刷新失败误读为提交失败。
     const committedResult = s.result;
     if (committedResult) {
@@ -1644,9 +1640,7 @@ async function remoteCheckBeforeCommitPanel(
 function buildReviewMessage(
   selected: CommitEntryMeta[],
   hidden: number,
-  hasUnversioned: boolean,
   hasMissing: boolean,
-  hasDir: boolean,
 ): string {
   const lines: string[] = [strings.panel.reviewTitle];
   lines.push(format(strings.panel.reviewTotal, { count: String(selected.length) }));
@@ -1658,7 +1652,7 @@ function buildReviewMessage(
     lines.push(`· ${meta.path}`);
   }
   lines.push('');
-  if (hasUnversioned) {
+  if (selected.some((meta) => meta.group === 'unversioned')) {
     lines.push(strings.panel.reviewAddNote);
   }
   if (selected.some((meta) => meta.kind === 'dir' && meta.props === 'modified')) {

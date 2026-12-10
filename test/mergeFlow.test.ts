@@ -24,7 +24,7 @@ import { runStatus } from '../src/core/status';
 import { WorkspaceLocks } from '../src/core/workspaceLock';
 import type { ConflictOpenTarget } from '../src/host/commands/conflicts';
 import { resetPanelRegistry } from '../src/host/panel/host';
-import { disposeOutputChannel, resetOutputState } from '../src/host/output';
+import { disposeOutputChannel, getOutputChannel, resetOutputState } from '../src/host/output';
 import { format, strings } from '../src/host/i18n';
 import { createSvnLab, writeFile, type SvnLab } from './helpers';
 
@@ -172,7 +172,7 @@ const vscodeMock = vi.hoisted(() => ({
   /** 模态确认框的调用次数（只统计带确认按钮的消息）。 */
   confirmCalls: 0,
   config: {} as Record<string, unknown>,
-  outputChannels: [] as Array<{ lines: string[]; appendLine(l: string): void; show(): void; dispose(): void }>,
+  outputChannels: [] as Array<{ lines: string[]; appendLine(l: string): void; show(preserveFocus: boolean): void; dispose(): void }>,
 }));
 
 vi.mock('vscode', () => ({
@@ -303,6 +303,7 @@ beforeEach(() => {
   vscodeMock.confirmDeferred = undefined;
   vscodeMock.confirmCalls = 0;
   vscodeMock.outputChannels.length = 0;
+  vscodeMock.config = {};
   setOperationRegistryForTest(new OperationRegistry(undefined, locks));
   conflictTargets = [];
   setConflictPanelOpener(async (target) => { conflictTargets.push(target); });
@@ -677,7 +678,9 @@ describe('合并面板：确认与执行', () => {
     void html;
   });
 
-  it('合并成功后合并记录回读失败：提示回读失败，结果区不把失败显示成没有合并记录', async () => {
+  it.each([true, false])('合并记录回读失败后按 showOutputOnError=%s 显示日志', async (enabled) => {
+    resetOutputState();
+    vscodeMock.config.showOutputOnError = enabled;
     const panel = await openPanel();
     await previewRevision3(panel);
     // 真实合并发出之后的合并记录读取失败：E200005 不是「没有合并记录」。
@@ -706,6 +709,9 @@ describe('合并面板：确认与执行', () => {
     const html = panel.lastRender()!.html;
     expect(html).toContain(t.reviewedFailed.replace('{message}', ''));
     expect(html).toContain('E200005');
+    const channel = getOutputChannel('merge')!;
+    expect(vi.mocked(channel.show).mock.calls).toEqual(enabled ? [[true]] : []);
+    expect(outputShowCalls()).toBe(enabled ? 1 : 0);
     expect(html).not.toContain(t.resultHeading);
     expect(html).not.toContain(t.mergeinfoNone);
     expect(html).not.toContain(MERGED_PREFIX);

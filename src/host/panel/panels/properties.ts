@@ -36,7 +36,7 @@ import { beginRecordedWrite, executeReviewedWrite } from '../../commands/reviewe
 import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
 import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
-import { decodingRunOptions, logCommand, logExitCode, showOutput } from '../../output';
+import { decodingRunOptions, logCommand, logExitCode, showOutputOnError } from '../../output';
 import { confirmModal } from '../../ui/confirm';
 import { createPanel, type PanelHandle } from '../host';
 import { createPropertiesPanelGates } from '../gates';
@@ -269,7 +269,7 @@ async function loadProperties(sessionId: string): Promise<void> {
     s.phase = 'loadError';
     s.error = result.message;
     pushRender();
-    showOutput(false, 'property');
+    showOutputOnError('property');
     return;
   }
   s.phase = 'ready';
@@ -520,7 +520,7 @@ async function writePending(
     s.error = fresh.message;
     s.errorKind = 'write';
     pushRenderFor(s, panel);
-    showOutput(false, 'property');
+    showOutputOnError('property');
     return;
   }
   const freshEntries = sortEntries(fresh.target?.properties ?? []);
@@ -537,7 +537,7 @@ async function writePending(
     s.errorKind = 'external';
     s.notice = null;
     pushRenderFor(s, panel);
-    showOutput(false, 'property');
+    showOutputOnError('property');
     return;
   }
   const beforeEntry = freshEntry;
@@ -607,7 +607,7 @@ async function writePending(
     s.restricted = getOperationRegistry().writeRestriction(s.wcRoot) !== undefined;
     applyWriteError(s, err);
     pushRenderFor(s, panel);
-    showOutput(false, 'property');
+    showOutputOnError('property');
     return;
   }
   await reloadAfterWrite(sessionId, s, panel, pending);
@@ -645,7 +645,7 @@ async function reloadAfterWrite(
     if (stillCurrent) {
       pushRenderFor(s, panel);
     }
-    showOutput(false, 'property');
+    showOutputOnError('property');
     return;
   }
   s.phase = 'ready';

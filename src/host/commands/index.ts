@@ -1,6 +1,6 @@
 /**
  * 命令注册总表。命令 ID 与 package.json 贡献点一一对应，
- * 顺序按子菜单分组（信息、提交、日常操作、更新、高级、获取、维护）排列。
+ * 菜单分组由 package.json 定义。
  */
 import type * as vscode from 'vscode';
 import { existsSync } from 'node:fs';
@@ -32,7 +32,7 @@ import { commandReveal } from './reveal';
 import { commandRevert } from './revert';
 import { commandShowOutput } from './showOutput';
 import { commandShowStatus } from './showStatus';
-import { commandUpdate } from './update';
+import { commandUpdate, commandUpdateToRevision } from './update';
 import { setCommitPanelContext } from '../panel/panels/commit';
 import { setIgnorePanelContext } from '../panel/panels/ignore';
 import { setCheckoutPanelContext } from '../panel/panels/checkout';
@@ -54,6 +54,7 @@ const COMMANDS: ReadonlyArray<{ id: string; handler: CommandHandler; kind: Outpu
   { id: 'svnAnywhere.showLocks', handler: commandShowLocks, kind: 'lock' },
   { id: 'svnAnywhere.commit', handler: commandCommit, kind: 'commit' },
   { id: 'svnAnywhere.update', handler: commandUpdate, kind: 'update' },
+  { id: 'svnAnywhere.updateToRevision', handler: commandUpdateToRevision, kind: 'update' },
   { id: 'svnAnywhere.editDepth', handler: commandDepth, kind: 'other' },
   { id: 'svnAnywhere.recoverOperation', handler: commandRecoverOperation, kind: 'other' },
   { id: 'svnAnywhere.refreshStatus', handler: commandRefreshStatus, kind: 'status' },

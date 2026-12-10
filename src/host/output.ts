@@ -8,7 +8,7 @@
 import * as vscode from 'vscode';
 import type { DecodingFallbackNotice } from '../core/encoding';
 import { LineBuffer, redactArgs, sanitizeText } from '../core/redact';
-import { readEncodingSettings } from './config';
+import { readEncodingSettings, readShowOutputOnError } from './config';
 import { format, strings } from './i18n';
 
 /**
@@ -175,6 +175,22 @@ export function showOutput(preserveFocus = false, kind: OutputKind = 'other'): v
     return;
   }
   getOutputChannel(kind)?.show(preserveFocus);
+}
+
+/** 失败时按设置显示输出，并保留当前焦点。 */
+export function showOutputOnError(kind: OutputKind = 'other'): void {
+  if (readShowOutputOnError()) {
+    showOutput(true, kind);
+  }
+}
+
+/** 操作完成后提供查看输出的入口，等待点击期间无需阻塞命令收口。 */
+export function notifyWithOutput(summary: string, kind: OutputKind = 'other'): void {
+  void vscode.window.showInformationMessage(summary, strings.output.viewButton).then((choice) => {
+    if (choice === strings.output.viewButton) {
+      showOutput(false, kind);
+    }
+  });
 }
 
 /** 解码回退失败（宽松兜底）时向 kind 频道写「编码回退失败」标注行。 */

@@ -1,8 +1,6 @@
 /**
- * 「更新」命令（F16/F17/F19）：执行前模态确认目标路径，确认后用原生
- * InputBox 输入目标版本号（正整数或 HEAD，非法输入提示后重试），再以进度
- * 通知执行 svn update（可取消），流式回显明细，完成后汇总最终 revision
- * 与冲突。更新执行段（performUpdate）供提交前检查（F145）复用。
+ * 「更新」直接更新到 HEAD，「更新到指定版本」通过原生 InputBox 选择版本。
+ * 更新以可取消的进度通知运行，明细、最终 revision 与冲突汇总写入频道。
  *
  * 跨面板入口（M4 阶段 7）：更新发现冲突时，互斥锁释放后的警告提供
  * 「打开冲突文件」与「处理冲突」两个动作；后者把本次更新目标范围交给
@@ -17,65 +15,73 @@ import { authScopeOfUrl, run } from '../../core/svnCli';
 import { escapePeg } from '../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
-import { createLineBuffer, decodingRunOptions, logCommand, logLine, showOutput } from '../output';
+import { createLineBuffer, decodingRunOptions, logCommand, logLine, notifyWithOutput, showOutput } from '../output';
 import { resolveBatchTargetGroups, resolveWorkingCopyTarget, summarizePaths, type WcTarget } from './target';
-import { confirmModal } from '../ui/confirm';
 import { authRunOptions } from '../auth';
 import { openConflictTarget } from './conflicts';
 
 export async function commandUpdate(uri?: vscode.Uri, uris?: vscode.Uri[]): Promise<void> {
-  const svnPath = readSvnPath();
+  return updateTargets(uri, uris, false);
+}
 
-  // 资源管理器多选批量：选区先去重嵌套路径（只保留最外层）再按工作副本分组，
-  // 一次确认与一次版本号输入，逐组执行多目标更新（输出按目标逐项可见）。
+export async function commandUpdateToRevision(uri?: vscode.Uri, uris?: vscode.Uri[]): Promise<void> {
+  return updateTargets(uri, uris, true);
+}
+
+async function updateTargets(
+  uri: vscode.Uri | undefined,
+  uris: vscode.Uri[] | undefined,
+  specifyRevision: boolean,
+): Promise<void> {
+  const svnPath = readSvnPath();
+  const label = specifyRevision ? strings.command.updateToRevision : strings.command.update;
+
+  // 多选先去重嵌套路径再按工作副本分组，指定版本时整个选区共用一次输入。
   if (uris && uris.length > 0) {
-    const groups = resolveBatchTargetGroups(uris, strings.command.update, 'update');
+    const groups = resolveBatchTargetGroups(uris, label, 'update');
     if (groups.length === 0) {
       return;
     }
-    const allTargets = groups.flatMap((group) => group.targetPaths);
-    const confirmed = await confirmModal(
-      format(strings.update.confirmTitle, { target: summarizePaths(allTargets) }),
-      strings.update.confirmButton,
-    );
-    if (!confirmed) {
+    const revision = specifyRevision ? await promptUpdateRevision() : undefined;
+    if (specifyRevision && revision === undefined) {
       return;
     }
-    const revision = await promptUpdateRevision();
-    if (revision === undefined) {
-      return;
-    }
-    for (const group of groups) {
-      await performUpdatePaths(
-        group.wcRoot,
-        group.targetPaths.map((path) => relative(group.wcRoot, path) || '.'),
-        summarizePaths(group.targetPaths),
-        svnPath,
-        { revision, conflictPrompt: true },
-      );
+    const summaries: string[] = [];
+    try {
+      for (const group of groups) {
+        await performUpdatePaths(
+          group.wcRoot,
+          group.targetPaths.map((path) => relative(group.wcRoot, path) || '.'),
+          summarizePaths(group.targetPaths),
+          svnPath,
+          { revision, conflictPrompt: true, onSuccess: (summary) => { summaries.push(summary); } },
+        );
+      }
+    } finally {
+      if (summaries.length > 0) {
+        const summary = summaries.length === 1
+          ? summaries[0]
+          : format(strings.update.batchDone, { count: String(summaries.length) });
+        notifyWithOutput(summary, 'update');
+      }
     }
     return;
   }
 
-  const target = await resolveWorkingCopyTarget(uri, strings.command.update, 'update');
+  const target = await resolveWorkingCopyTarget(uri, label, 'update');
   if (!target) {
     return;
   }
-
-  const confirmed = await confirmModal(
-    format(strings.update.confirmTitle, { target: target.targetPath }),
-    strings.update.confirmButton,
-  );
-  if (!confirmed) {
+  const revision = specifyRevision ? await promptUpdateRevision() : undefined;
+  if (specifyRevision && revision === undefined) {
     return;
   }
 
-  const revision = await promptUpdateRevision();
-  if (revision === undefined) {
-    return;
-  }
-
-  await performUpdate(target, svnPath, { revision, conflictPrompt: true });
+  await performUpdate(target, svnPath, {
+    revision,
+    conflictPrompt: true,
+    onSuccess: (summary) => notifyWithOutput(summary, 'update'),
+  });
 }
 
 /**
@@ -137,6 +143,8 @@ export interface UpdateRunOptions {
    * 会展示冲突分组并提供 P7 入口，不阻塞返回）。
    */
   conflictPrompt?: boolean;
+  /** 汇报无冲突的完成结果，供调用方合并多副本通知。 */
+  onSuccess?: (summary: string) => void;
 }
 
 /**
@@ -272,17 +280,14 @@ async function executeUpdate(
   const uniqueRevisions = [
     ...new Set(result.finalRevisions ?? (result.finalRevision === undefined ? [] : [result.finalRevision])),
   ];
-  logLine(
-    uniqueRevisions.length === 0
-      ? strings.update.doneNoRevision
-      : uniqueRevisions.length === 1
-        ? format(strings.update.done, { revision: String(uniqueRevisions[0]) })
-        : format(strings.update.doneRevisions, {
-            revisions: uniqueRevisions.map(String).join('、'),
-          }),
-    'update',
-  );
-  showOutput(false, 'update');
+  const summary = uniqueRevisions.length === 0
+    ? strings.update.doneNoRevision
+    : uniqueRevisions.length === 1
+      ? format(strings.update.done, { revision: String(uniqueRevisions[0]) })
+      : format(strings.update.doneRevisions, {
+          revisions: uniqueRevisions.map(String).join('、'),
+        });
+  logLine(summary, 'update');
 
   if (result.conflicts.length > 0) {
     // conflictPrompt 形态的带按钮警告由 performUpdate 在释放互斥锁后弹出
@@ -301,7 +306,9 @@ async function executeUpdate(
   // conflictPrompt 形态的带按钮提示同样在释放互斥锁后由 performUpdatePaths
   // 弹出；这里只覆盖无按钮的即时警告（提交前检查链路）。
   const summaryTotal = Object.values(result.conflictSummary ?? {}).reduce((sum, n) => sum + (n ?? 0), 0);
-  if (!options.conflictPrompt && summaryTotal > 0) {
+  if (summaryTotal === 0) {
+    options.onSuccess?.(summary);
+  } else if (!options.conflictPrompt && summaryTotal > 0) {
     void vscode.window.showWarningMessage(format(strings.update.conflictsUnresolved, { count: String(summaryTotal) }));
   }
   return result;
@@ -325,6 +332,7 @@ async function promptConflictOpen(
     }),
     strings.update.openConflictButton,
     strings.update.handleConflictsButton,
+    strings.output.viewButton,
   );
   if (choice === strings.update.openConflictButton) {
     await openConflictFiles(wcRoot, conflicts);
@@ -332,6 +340,8 @@ async function promptConflictOpen(
   }
   if (choice === strings.update.handleConflictsButton) {
     await openConflictTarget({ source: 'update', wcRoot, scopeRelPath });
+  } else if (choice === strings.output.viewButton) {
+    showOutput(false, 'update');
   }
 }
 
@@ -347,9 +357,12 @@ async function promptConflictOpenUnresolved(
   const choice = await vscode.window.showWarningMessage(
     format(strings.update.conflictsUnresolved, { count: String(count) }),
     strings.update.handleConflictsButton,
+    strings.output.viewButton,
   );
   if (choice === strings.update.handleConflictsButton) {
     await openConflictTarget({ source: 'update', wcRoot, scopeRelPath });
+  } else if (choice === strings.output.viewButton) {
+    showOutput(false, 'update');
   }
 }
 

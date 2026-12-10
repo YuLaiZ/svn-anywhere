@@ -7,9 +7,8 @@
  */
 import * as vscode from 'vscode';
 import { SvnError } from '../../core/errors';
-import { readShowOutputOnError } from '../config';
 import { format, strings } from '../i18n';
-import { logExitCode, logLine, showOutput, type OutputKind } from '../output';
+import { logExitCode, logLine, showOutput, showOutputOnError, type OutputKind } from '../output';
 
 /**
  * 命令回调签名：资源管理器单选传 uri；多选时 VSCode 额外把完整选区作为
@@ -78,9 +77,7 @@ export function showCommandError(err: unknown, kind: OutputKind = 'other'): void
 
 /** 弹错误摘要；按配置决定是否先自动切到输出面板（不抢焦点）。 */
 function showErrorSummary(summary: string, kind: OutputKind): void {
-  if (readShowOutputOnError()) {
-    showOutput(true, kind);
-  }
+  showOutputOnError(kind);
   void vscode.window
     .showErrorMessage(summary, strings.error.buttonShowOutput)
     .then((picked) => {

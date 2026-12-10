@@ -23,10 +23,12 @@ const state = {
   /** showOpenDialog 选中结果（undefined 表示取消）。 */
   openDialogResult: undefined,
   channels: [],
+  outputShows: [],
+  chooseOutputNotice: undefined,
   registered: new Map(),
   activeCommandIds: new Set(),
   disposables: [],
-  /** 模态确认框（更新确认）返回的按钮；undefined 表示用户取消。 */
+  /** 模态确认框返回的按钮；undefined 表示用户取消。 */
   confirmResult: undefined,
   /** 非模态警告消息（如冲突提示）按钮点击结果；undefined 表示未点击。 */
   warningChoice: undefined,
@@ -546,7 +548,10 @@ const fakeVscode = {
         lines: [],
         shown: 0,
         appendLine(line) { ch.lines.push(line); state.allLines.push(line); },
-        show() { ch.shown += 1; },
+        show(preserveFocus) {
+          ch.shown += 1;
+          state.outputShows.push({ title, preserveFocus });
+        },
         dispose() {},
       };
       state.channels.push(ch);
@@ -554,6 +559,7 @@ const fakeVscode = {
     },
     showInformationMessage(message, ...items) {
       state.information.push(message);
+      if (items.includes('查看输出')) return Promise.resolve(state.chooseOutputNotice?.(message));
       // 说明编辑确认：inputResult 为 undefined 时视为取消（与旧 showInputBox 语义一致）。
       const choice = state.inputResult === undefined ? undefined : state.messageChoice;
       return Promise.resolve(items.length > 0 ? choice : undefined);
@@ -1180,13 +1186,17 @@ async function main() {
   check('文件目标：频道含 modified 原词明细', statusOutput.includes('[modified] a.txt'), statusOutput.slice(-500));
   check('目录目标：频道含 unversioned 原词明细', statusOutput.includes('[unversioned] untracked.txt'));
 
-  console.log('场景 7：真实副本「更新」——模态确认后执行，频道有明细与最终 revision');
+  console.log('场景 7：真实副本「更新」直接到 HEAD，通知提供查看输出');
   const remote = svnLab.checkout('remote');
   writeFileSync(join(remote, 'remote-new.txt'), 'new');
   svn(['add', '-q', '--parents', 'remote-new.txt'], remote);
   svn(['commit', '-q', '-m', 'remote add'], remote);
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
+  const warningBeforeUpdate = state.warning.length;
+  const inputBeforeUpdate = state.inputBoxCalls;
+  const outputShowsBeforeUpdate = state.outputShows.length;
+  const infoBeforeUpdate = state.information.length;
+  let chooseUpdateOutput;
+  state.chooseOutputNotice = () => new Promise((resolve) => { chooseUpdateOutput = resolve; });
   const linesBeforeUpdate = channelText().length;
   // 对目录驱动更新：单文件目标拉不到远端新增文件。
   await state.registered.get('svnAnywhere.update')({ fsPath: probe, scheme: 'file' });
@@ -1195,25 +1205,36 @@ async function main() {
   check('频道记录了实际执行的 update 命令', updateOutput.includes('update --non-interactive'));
   check('频道含流式明细行 A', updateOutput.includes('A    remote-new.txt'), updateOutput.slice(-600));
   check('频道含最终 revision 汇总', updateOutput.includes('更新完成，当前 revision'));
-  state.confirmResult = undefined;
+  check('更新无确认和版本号输入', state.warning.length === warningBeforeUpdate && state.inputBoxCalls === inputBeforeUpdate);
+  check('成功只有一条总结通知，未自动打开输出',
+    state.information.length === infoBeforeUpdate + 1 && state.outputShows.length === outputShowsBeforeUpdate &&
+    typeof chooseUpdateOutput === 'function');
+  chooseUpdateOutput?.('查看输出');
+  await Promise.resolve();
+  check('点击查看输出后聚焦更新频道',
+    state.outputShows.length === outputShowsBeforeUpdate + 1 &&
+    state.outputShows.at(-1)?.title === 'SVN Anywhere · 更新' &&
+    state.outputShows.at(-1)?.preserveFocus === false);
+  state.chooseOutputNotice = undefined;
 
-  console.log('场景 8：真实副本「更新」——模态取消后不执行');
+  console.log('场景 8：真实副本「更新到指定版本」——取消输入后不执行');
   const progressBeforeCancel = state.progressTitles.length;
   const linesBeforeCancel = channelText().length;
-  await state.registered.get('svnAnywhere.update')({ fsPath: probe, scheme: 'file' });
+  state.inputQueue = [undefined];
+  await state.registered.get('svnAnywhere.updateToRevision')({ fsPath: probe, scheme: 'file' });
   const cancelOutput = channelText().slice(linesBeforeCancel);
   check('取消后不进进度、不执行 svn update',
     state.progressTitles.length === progressBeforeCancel && !cancelOutput.includes('> svn update'),
     cancelOutput.slice(-300));
 
-  console.log('场景 9：真实副本「清理」——模态确认后完成写频道');
-  state.confirmResult = '清理';
+  console.log('场景 9：真实副本「清理」直接执行并写入频道');
+  const warningBeforeCleanup = state.warning.length;
+  const showsBeforeCleanup = state.outputShows.length;
   const linesBeforeCleanup = channelText().length;
   await state.registered.get('svnAnywhere.cleanup')({ fsPath: join(probe, 'a.txt'), scheme: 'file' });
   const cleanupOutput = channelText().slice(linesBeforeCleanup);
-  check('确认框写明影响范围（svn cleanup 与目标）',
-    state.warning.some((m) => m.includes('svn cleanup') && m.includes(probe)),
-    JSON.stringify(state.warning.slice(-3)));
+  check('清理未弹确认框或自动打开输出',
+    state.warning.length === warningBeforeCleanup && state.outputShows.length === showsBeforeCleanup);
   check('频道写清理完成', cleanupOutput.includes('清理完成。'), cleanupOutput.slice(-300));
   state.confirmResult = undefined;
 
@@ -1221,8 +1242,6 @@ async function main() {
   writeFileSync(join(remote, 'a.txt'), 'remote edit\n');
   svn(['commit', '-q', '-m', 'remote edit a'], remote);
   writeFileSync(join(probe, 'a.txt'), 'local edit\n');
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   const warningBeforeConflict = state.warning.length;
   const linesBeforeConflict = channelText().length;
   await state.registered.get('svnAnywhere.update')({ fsPath: probe, scheme: 'file' });
@@ -1288,6 +1307,7 @@ async function main() {
   const panel12 = await openCommitPanel(probe3, 'data-row-id="fresh.txt"');
   const lastFrame = panel12.webview.posted.filter((m) => m.type === 'render').at(-1);
   const data12 = await waitRender(panel12, 'fresh.txt');
+  check('提交面板说明留空提示与直接提交行为一致', data12.html.includes('允许留空；未填写说明将直接提交'));
   check(
     '未版本控制默认不勾选',
     data12.html.includes('data-row-id="fresh.txt"') && !/data-row-id="fresh\.txt"[^>]*checked/.test(data12.html),
@@ -1308,17 +1328,20 @@ async function main() {
   );
   check('未勾选项保持本地变更', svn(['status'], probe3).includes('c2.txt'));
 
-  // F24/F80：空说明提交（开关默认允许，空说明二次确认）。
-  state.confirmResult = '继续';
+  // 空说明提交（开关默认允许）。
+  const warningBeforeEmpty = state.warning.length;
+  const showsBeforeEmpty = state.outputShows.length;
   const infoBeforeEmpty = state.information.length;
   await commitViaPanel(panel12, ['c2.txt'], '');
-  check('空说明经二次确认后提交成功', await waitNewInfo('提交成功', infoBeforeEmpty),
+  check('空说明直接提交成功', await waitNewInfo('提交成功', infoBeforeEmpty),
     JSON.stringify(state.information.slice(infoBeforeEmpty)).slice(0, 300));
-  check('空说明弹了二次确认', state.warning.some((m) => m.includes('提交说明为空')));
+  check('空说明提交无确认框且不自动打开输出',
+    state.warning.length === warningBeforeEmpty && state.outputShows.length === showsBeforeEmpty);
 
-  // 提交内添加：勾选未版本控制项 → 范围确认 → 先 add 再 commit。
+  // 提交内添加：勾选未版本控制项后先 add 再 commit。
   const freshRevisionBefore = svn(['info', '--show-item', 'revision', svnLab.repoUrl]);
   const infoBeforeFresh = state.information.length;
+  const warningBeforeFresh = state.warning.length;
   await commitViaPanel(panel12, ['fresh.txt'], 'add fresh file');
   await waitNewInfo('提交成功', infoBeforeFresh);
   check(
@@ -1326,7 +1349,7 @@ async function main() {
     svn(['cat', '-r', 'HEAD', 'fresh.txt'], probe3) === 'fresh body\n' &&
       svn(['info', '--show-item', 'revision', svnLab.repoUrl]) !== freshRevisionBefore,
   );
-  check('范围确认列出待添加说明', state.warning.some((m) => m.includes('先登记 SVN 添加') || m.includes('未版本控制')));
+  check('常规勾选待添加项无确认框', state.warning.length === warningBeforeFresh);
   state.confirmResult = undefined;
 
   console.log('场景 13：P1 面板 missing——确认后 svn delete --force 并提交删除远端文件');
@@ -1336,13 +1359,15 @@ async function main() {
   rmSync(join(probe3, 'drop.txt'));
   state.confirmResult = '继续';
   const linesBeforeMissing = channelText().length;
+  const warningBeforeMissing = state.warning.length;
   const infoBeforeMissing = state.information.length;
   const panel13 = await openCommitPanel(probe3, 'data-row-id="drop.txt"');
   const infoBefore13 = state.information.length;
   await commitViaPanel(panel13, ['drop.txt'], 'chore: drop file');
   await waitNewInfo('提交成功', infoBefore13);
   const missingOutput = channelText().slice(linesBeforeMissing);
-  check('missing 范围确认出现', state.warning.some((m) => m.includes('missing') || m.includes('未登记 SVN 删除')));
+  check('missing 只弹一次范围确认',
+    state.warning.length === warningBeforeMissing + 1 && state.warning.at(-1)?.includes('其中 missing 项'));
   check('commit 输出含删除行 Deleting', missingOutput.includes('Deleting       drop.txt'), missingOutput.slice(-600));
   check('提交成功提示', state.information.slice(infoBeforeMissing).some((m) => m.includes('提交成功')));
   let remoteMissing = false;
@@ -1411,12 +1436,20 @@ async function main() {
   state.inputResult = `file://${foreign.lab}/repo`;
   state.confirmResult = '重定位';
   const warningBeforeForeign = state.warning.length;
+  const showsBeforeForeign = state.outputShows.length;
   await state.registered.get('svnAnywhere.relocate')({ fsPath: probe6, scheme: 'file' });
   check(
     '换仓库失败给针对性提示',
     state.warning.slice(warningBeforeForeign).some((m) => m.includes('同一仓库换地址')),
     JSON.stringify(state.warning.slice(warningBeforeForeign)),
   );
+  check('换仓库失败打开输出并保留焦点',
+    state.outputShows.length === showsBeforeForeign + 1 && state.outputShows.at(-1)?.preserveFocus === true);
+  state.configOverrides = { svnAnywhere: { showOutputOnError: false } };
+  await state.registered.get('svnAnywhere.relocate')({ fsPath: probe6, scheme: 'file' });
+  check('关闭错误自动显示后，换仓库失败不打开输出',
+    state.outputShows.length === showsBeforeForeign + 1);
+  state.configOverrides = undefined;
   state.inputResult = undefined;
   state.confirmResult = undefined;
 
@@ -2071,8 +2104,6 @@ async function main() {
   svn(['propset', '-q', 'svn:externals', '-F', join(extMain, '.svn', 'ext-def.tmp'), '.'], extMain);
   rmSync(join(extMain, '.svn', 'ext-def.tmp'));
   svn(['commit', '-q', '-m', 'declare externals'], extMain);
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   await state.registered.get('svnAnywhere.update')({ fsPath: extMain, scheme: 'file' });
   state.confirmResult = undefined;
   // 外部副本内产生修改 + 主副本修改。
@@ -2504,8 +2535,6 @@ async function main() {
   svn(['propset', '-q', 'svn:externals', '-F', join(main40e, '.svn', 'ext-def.tmp'), '.'], main40e);
   rmSync(join(main40e, '.svn', 'ext-def.tmp'));
   svn(['commit', '-q', '-m', 'init with externals'], main40e);
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   await state.registered.get('svnAnywhere.update')({ fsPath: main40e, scheme: 'file' });
   writeFileSync(join(main40e, 'vendor', 's.txt'), 'v2 in external');
   writeFileSync(join(main40e, 'a.txt'), 'v2 main');
@@ -2569,7 +2598,7 @@ async function main() {
   check('无 uri 且无活动编辑器时静默返回（不转发）',
     state.executedCommands.length === executedBefore42 + 1);
 
-  console.log('场景 43：右键「更新」输入指定版本号——-r 生效，svn info 显示目标版本');
+  console.log('场景 43：「更新到指定版本」输入指定版本号——-r 生效，svn info 显示目标版本');
   const lab43 = makeSvnLab();
   const base43 = lab43.checkout('base43');
   writeFileSync(join(base43, 'a.txt'), 'v1\n');
@@ -2578,10 +2607,9 @@ async function main() {
   const other43 = lab43.checkout('other43');
   writeFileSync(join(other43, 'a.txt'), 'v2\n');
   svn(['commit', '-q', '-m', 'r2'], other43);
-  state.confirmResult = '更新';
   state.inputQueue = ['1'];
   const linesBefore43 = channelText().length;
-  await state.registered.get('svnAnywhere.update')({ fsPath: base43, scheme: 'file' });
+  await state.registered.get('svnAnywhere.updateToRevision')({ fsPath: base43, scheme: 'file' });
   const out43 = channelText().slice(linesBefore43);
   check('频道回显带 -r 1 的更新命令', out43.includes('update --non-interactive -r 1'), out43.slice(-400));
   const infoRev43 = () => Number(svn(['info', '--show-item', 'revision', '.'], base43).trim());
@@ -2589,7 +2617,7 @@ async function main() {
   check('内容回退到 r1', readFileSync(join(base43, 'a.txt'), 'utf8') === 'v1\n');
   state.inputQueue = ['HEAD'];
   const linesBefore43b = channelText().length;
-  await state.registered.get('svnAnywhere.update')({ fsPath: base43, scheme: 'file' });
+  await state.registered.get('svnAnywhere.updateToRevision')({ fsPath: base43, scheme: 'file' });
   check('HEAD 更新回显 -r HEAD', channelText().slice(linesBefore43b).includes('-r HEAD'));
   check('HEAD 后回到最新 revision 且内容同步',
     infoRev43() === 2 && readFileSync(join(base43, 'a.txt'), 'utf8') === 'v2\n');
@@ -2602,11 +2630,10 @@ async function main() {
   writeFileSync(join(wc44, 'a.txt'), 'v1\n');
   svn(['add', '-q', '--parents', 'a.txt'], wc44);
   svn(['commit', '-q', '-m', 'init'], wc44);
-  state.confirmResult = '更新';
   state.inputQueue = ['abc', '0', '-1', '1'];
   const warningBefore44 = state.warning.length;
   const linesBefore44 = channelText().length;
-  await state.registered.get('svnAnywhere.update')({ fsPath: wc44, scheme: 'file' });
+  await state.registered.get('svnAnywhere.updateToRevision')({ fsPath: wc44, scheme: 'file' });
   check('非法输入每次提示后重试（3 次提示）',
     state.warning.slice(warningBefore44).filter((m) => m.includes('版本号须为正整数或 HEAD')).length === 3,
     JSON.stringify(state.warning.slice(warningBefore44)));
@@ -2614,7 +2641,7 @@ async function main() {
   const progressBefore44 = state.progressTitles.length;
   const linesBefore44b = channelText().length;
   state.inputQueue = [undefined];
-  await state.registered.get('svnAnywhere.update')({ fsPath: wc44, scheme: 'file' });
+  await state.registered.get('svnAnywhere.updateToRevision')({ fsPath: wc44, scheme: 'file' });
   check('取消版本号输入不执行更新',
     state.progressTitles.length === progressBefore44 && !channelText().slice(linesBefore44b).includes('> svn update'),
     channelText().slice(linesBefore44b).slice(-300));
@@ -2631,9 +2658,7 @@ async function main() {
   writeFileSync(join(other45, 'c.txt'), 'line1\nremote\n');
   svn(['commit', '-q', '-m', 'remote edit'], other45);
   writeFileSync(join(base45, 'c.txt'), 'line1\nlocal\n');
-  state.confirmResult = '更新';
   state.warningChoice = '打开冲突文件';
-  state.inputQueue = ['HEAD'];
   const executedBefore45 = state.executedCommands.length;
   await state.registered.get('svnAnywhere.update')({ fsPath: base45, scheme: 'file' });
   const conflictCmds45 = state.executedCommands.slice(executedBefore45);
@@ -2655,9 +2680,7 @@ async function main() {
   svn(['delete', '-q', 'dir'], other46);
   svn(['commit', '-q', '-m', 'remote delete dir'], other46);
   writeFileSync(join(base46, 'dir', 'nested.txt'), 'local edit\n');
-  state.confirmResult = '更新';
   state.warningChoice = '打开冲突文件';
-  state.inputQueue = ['HEAD'];
   const warningBefore46 = state.warning.length;
   const executedBefore46 = state.executedCommands.length;
   await state.registered.get('svnAnywhere.update')({ fsPath: base46, scheme: 'file' });
@@ -2683,8 +2706,6 @@ async function main() {
   writeFileSync(join(other47, 'c.txt'), 'line1\nremote\n');
   svn(['commit', '-q', '-m', 'remote edit'], other47);
   writeFileSync(join(base47, 'c.txt'), 'line1\nlocal\n');
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   state.warningGate = 'hold';
   const linesBefore47 = channelText().length;
   const updating47 = state.registered.get('svnAnywhere.update')({ fsPath: base47, scheme: 'file' });
@@ -2698,7 +2719,6 @@ async function main() {
   check('冲突警告已弹出（挂起等待用户处理）', warned47,
     JSON.stringify(state.warning.slice(warningBase47).filter((m) => m.includes('冲突'))));
   // 锁已释放：同副本清理不被「工作副本有未完成操作」拒绝，正常完成。
-  state.confirmResult = '清理';
   const warningBefore47 = state.warning.length;
   const linesBefore47c = channelText().length;
   await state.registered.get('svnAnywhere.cleanup')({ fsPath: base47, scheme: 'file' });
@@ -2735,8 +2755,6 @@ async function main() {
   await state.registered.get('svnAnywhere.showStatus')({ fsPath: join(wc48, 'a.txt'), scheme: 'file' });
   const statusText48 = channelTextOf('SVN Anywhere · 状态');
   check('状态频道含 modified 明细', statusText48.includes('[modified] a.txt'), statusText48.slice(-300));
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   await state.registered.get('svnAnywhere.update')({ fsPath: wc48, scheme: 'file' });
   const updateText48 = channelTextOf('SVN Anywhere · 更新');
   check('更新频道含 update 命令回显与 revision 汇总',
@@ -2744,7 +2762,6 @@ async function main() {
     updateText48.slice(-400));
   check('状态频道不含 update 输出（互不覆盖）', !statusText48.includes('> svn update'), statusText48.slice(-200));
   check('更新频道不含状态明细（互不覆盖）', !updateText48.includes('[modified] a.txt'), updateText48.slice(-300));
-  state.confirmResult = '清理';
   await state.registered.get('svnAnywhere.cleanup')({ fsPath: wc48, scheme: 'file' });
   const otherText48 = channelTextOf('SVN Anywhere');
   check('其它频道（SVN Anywhere）含清理输出', otherText48.includes('清理完成。'), otherText48.slice(-300));
@@ -2855,9 +2872,8 @@ async function main() {
   const opLogCountBefore50 = (channelByTitle('SVN Anywhere · 操作日志') || { lines: [] }).lines.length;
   const updateLinesBefore50 = (channelByTitle('SVN Anywhere · 更新') || { lines: [] }).lines.length;
   try {
-    state.confirmResult = '更新';
-    // InputBox 顺序：版本号 HEAD → 认证用户名 → 认证密码（password 输入框）。
-    state.inputQueue = ['HEAD', 'reviewer', 'pass123'];
+    // 更新所需的输入只有认证用户名与密码。
+    state.inputQueue = ['reviewer', 'pass123'];
     await state.registered.get('svnAnywhere.update')({ fsPath: wc50, scheme: 'file' });
     const updateLines50 = channelByTitle('SVN Anywhere · 更新').lines.slice(updateLinesBefore50);
     check('重试成功：更新频道含最终 revision 汇总', updateLines50.some((l) => l.includes('更新完成，当前 revision 3')),
@@ -2939,23 +2955,19 @@ async function main() {
   svn(['commit', '-q', '-m', 'remote change'], other51);
   const head51 = Number(svn(['info', '--show-item', 'revision', lab51.repoUrl]).trim());
   const uri51 = (p) => ({ fsPath: p, scheme: 'file' });
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   const warningBefore51 = state.warning.length;
+  const inputBefore51 = state.inputBoxCalls;
   const linesBefore51 = channelText().length;
   // 多选形态：(uri, uris[])，选区含嵌套（d1/a.txt、d1/sub 在 d1 内）与并列目标 d2。
   await state.registered.get('svnAnywhere.update')(
     uri51(join(base51, 'd1/a.txt')),
     [uri51(join(base51, 'd1/a.txt')), uri51(join(base51, 'd1/sub')), uri51(join(base51, 'd1')), uri51(join(base51, 'd2'))],
   );
-  const confirmMsg51 = state.warning[warningBefore51] ?? '';
-  check('确认框列出全部去重后目标（d1、d2），嵌套内层不重复出现',
-    confirmMsg51.includes('d1') && confirmMsg51.includes(join(base51, 'd2')) &&
-    !confirmMsg51.includes(join(base51, 'd1/a.txt')),
-    confirmMsg51);
+  check('多选更新无确认和版本号输入',
+    state.warning.length === warningBefore51 && state.inputBoxCalls === inputBefore51);
   const out51 = channelText().slice(linesBefore51);
   check('一次 svn update 携带去重后的两个目标（一次执行）',
-    out51.includes('update --non-interactive -r HEAD d1 d2'), out51.slice(-400));
+    out51.includes('update --non-interactive d1 d2'), out51.slice(-400));
   check('结果逐项可见：两个目标下的明细路径都出现在频道',
     out51.includes('d1/a.txt') && out51.includes('d2/c.txt'), out51.slice(-400));
   check('两处内容都已更新到远端版本',
@@ -3066,22 +3078,22 @@ async function main() {
   svn(['commit', '-q', '-m', 'remote change'], other53);
   const head53 = Number(svn(['info', '--show-item', 'revision', lab53.repoUrl]).trim());
   const uri53 = (p) => ({ fsPath: p, scheme: 'file' });
-  state.confirmResult = '更新';
-  state.inputQueue = ['HEAD'];
   const warningBefore53 = state.warning.length;
+  const inputBefore53 = state.inputBoxCalls;
   const linesBefore53 = channelText().length;
+  const infoBefore53 = state.information.length;
   // 多选外层副本根 + 嵌套独立副本：字符串上嵌套但分属两个工作副本。
   await state.registered.get('svnAnywhere.update')(
     uri53(base53),
     [uri53(base53), uri53(nested53)],
   );
-  const confirmMsg53 = state.warning[warningBefore53] ?? '';
-  check('确认框同时列出外层与嵌套副本目标（操作意图不丢失）',
-    confirmMsg53.includes(base53) && confirmMsg53.includes(nested53),
-    confirmMsg53);
+  check('多选更新无确认和版本号输入',
+    state.warning.length === warningBefore53 && state.inputBoxCalls === inputBefore53);
+  check('跨副本更新只发一条成功汇总',
+    state.information.length === infoBefore53 + 1 && state.information.at(-1) === '已更新 2 个工作副本。');
   const out53 = channelText().slice(linesBefore53);
   check('两个副本各自执行一次 update（两条命令回显）',
-    (out53.match(/> svn update --non-interactive -r HEAD \./g) || []).length === 2,
+    (out53.match(/> svn update --non-interactive \./g) || []).length === 2,
     out53.slice(-500));
   check('外层与嵌套副本 revision 都到 HEAD（修复前嵌套被吞、revision 停留）',
     Number(svn(['info', '--show-item', 'revision', '.'], base53).trim()) === head53 &&

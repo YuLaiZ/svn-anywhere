@@ -1,5 +1,5 @@
 /**
- * 「清理」命令（F59）：模态确认（写明影响范围）后在进度通知中执行
+ * 「清理」命令（F59）：在进度通知中执行
  * svn cleanup，输出原样进输出频道。
  */
 import * as vscode from 'vscode';
@@ -10,22 +10,12 @@ import { beginDailyWrite, executeRecordedWrite } from './dailyCommon';
 import { escapePeg } from '../../core/workspace';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
-import { createLineBuffer, decodingRunOptions, logCommand, logLine, showOutput } from '../output';
+import { createLineBuffer, decodingRunOptions, logCommand, logLine, notifyWithOutput } from '../output';
 import { resolveWorkingCopyTarget } from './target';
-import { confirmModal } from '../ui/confirm';
 
 export async function commandCleanup(uri?: vscode.Uri): Promise<void> {
   const target = await resolveWorkingCopyTarget(uri, strings.command.cleanup);
   if (!target) {
-    return;
-  }
-
-  // 二次确认：cleanup 会清理工作副本锁与未完成的操作日志，统一走模态确认。
-  const confirmed = await confirmModal(
-    format(strings.cleanup.confirmTitle, { target: target.targetPath }),
-    strings.cleanup.confirmButton,
-  );
-  if (!confirmed) {
     return;
   }
 
@@ -44,14 +34,13 @@ export async function commandCleanup(uri?: vscode.Uri): Promise<void> {
   const operationId = await beginDailyWrite(target.wcRoot, rel, 'dir', 'cleanup', [rel], 'cleanup');
   if (!operationId) return;
   await executeRecordedWrite(operationId, () =>
-    runCleanup(svnPath, ['cleanup', escapePeg(rel)], target, cleanupTarget));
+    runCleanup(svnPath, ['cleanup', escapePeg(rel)], target));
 }
 
 async function runCleanup(
   svnPath: string,
   args: string[],
   target: { targetPath: string; wcRoot: string },
-  cleanupTarget: string,
 ): Promise<void> {
   await vscode.window.withProgress(
     {
@@ -76,5 +65,5 @@ async function runCleanup(
   );
 
   logLine(strings.cleanup.done);
-  showOutput(false);
+  notifyWithOutput(strings.cleanup.done);
 }

@@ -10,11 +10,14 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type * as vscode from 'vscode';
 import { setOperationRegistryForTest, getOperationRegistry } from '../src/core/operations';
 import { disposeOutputChannel, resetOutputState, getOutputChannel } from '../src/host/output';
-import { strings } from '../src/host/i18n';
+import { format, strings } from '../src/host/i18n';
 import { createSvnLab, type SvnLab } from './helpers';
 
 const vscodeMock = vi.hoisted(() => ({
   information: [] as string[],
+  noticeButtons: [] as string[][],
+  infoResponse: undefined as Promise<string | undefined> | undefined,
+  outputShows: [] as boolean[],
   warning: [] as string[],
   /** 模态确认框返回的按钮；undefined 表示用户取消。 */
   confirmResult: undefined as string | undefined,
@@ -31,20 +34,22 @@ vi.mock('vscode', () => ({
     createOutputChannel: () => {
       const ch = {
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         appendLine(line: string) {
           ch.lines.push(line);
         },
-        show() {
-          ch.shown += 1;
+        show(preserveFocus: boolean) {
+          ch.shows.push(preserveFocus);
+          vscodeMock.outputShows.push(preserveFocus);
         },
         dispose() {},
       };
       return ch;
     },
-    showInformationMessage: (message: string) => {
+    showInformationMessage: (message: string, ...items: string[]) => {
       vscodeMock.information.push(message);
-      return Promise.resolve(undefined);
+      vscodeMock.noticeButtons.push(items);
+      return vscodeMock.infoResponse ?? Promise.resolve(undefined);
     },
     showWarningMessage: (message: string) => {
       vscodeMock.warning.push(message);
@@ -116,6 +121,9 @@ beforeEach(() => {
   disposeOutputChannel();
   resetOutputState();
   vscodeMock.information.length = 0;
+  vscodeMock.noticeButtons.length = 0;
+  vscodeMock.infoResponse = undefined;
+  vscodeMock.outputShows.length = 0;
   vscodeMock.warning.length = 0;
   vscodeMock.confirmResult = undefined;
   vscodeMock.inputResult = undefined;
@@ -144,11 +152,19 @@ afterEach(async () => {
 });
 
 describe('commandAdd（添加）', () => {
-  it('unversioned 文件：登记添加成功（status A），提示含路径', async () => {
+  it('登记添加成功后仅提示一次，点击查看输出才打开日志', async () => {
     writeFile('new.txt', 'v1\n');
+    let chooseOutput!: (choice: string) => void;
+    vscodeMock.infoResponse = new Promise((resolve) => { chooseOutput = resolve; });
     await commandAdd(makeUri(join(wc, 'new.txt')));
     expect(svnCli(['status'])).toMatch(/^A\s+new\.txt/m);
-    expect(vscodeMock.information.some((m) => m.includes('new.txt'))).toBe(true);
+    expect(vscodeMock.information).toEqual(['已登记添加：new.txt']);
+    expect(vscodeMock.noticeButtons).toEqual([[strings.output.viewButton]]);
+    expect(channelText()).toContain('> svn add');
+    expect(vscodeMock.outputShows).toEqual([]);
+
+    chooseOutput(strings.output.viewButton);
+    await vi.waitFor(() => expect(vscodeMock.outputShows).toEqual([false]));
   });
 
   it('深层路径：--parents 补齐未版本控制上级目录', async () => {
@@ -180,10 +196,27 @@ describe('commandAdd（添加）', () => {
   });
 });
 
+async function expectSuccessOutputNotice(message: string, run: () => Promise<void>): Promise<void> {
+  let choose!: (value: string) => void;
+  const response = new Promise<string>((resolve) => { choose = resolve; });
+  vscodeMock.infoResponse = response;
+  await run();
+  expect(vscodeMock.information).toEqual([message]);
+  expect(vscodeMock.noticeButtons).toEqual([['查看输出']]);
+  expect(vscodeMock.outputShows).toEqual([]);
+
+  choose('查看输出');
+  await response;
+  expect(vscodeMock.outputShows).toEqual([false]);
+  const channel = getOutputChannel('other') as unknown as { shows: boolean[] };
+  expect(channel.shows).toEqual([false]);
+}
+
 describe('commandDelete（删除）', () => {
   it('确认框写明删除本地文件与不可逆性；确认后本地文件消失并登记删除', async () => {
     vscodeMock.confirmResult = strings.deleteOp.confirmButton;
-    await commandDelete(makeUri(join(wc, 'mod.txt')));
+    await expectSuccessOutputNotice(format(strings.deleteOp.done, { path: 'mod.txt' }),
+      () => commandDelete(makeUri(join(wc, 'mod.txt'))));
     const confirm = vscodeMock.warning.find((m) => m.includes('mod.txt'));
     expect(confirm).toContain('删除本地文件并登记 SVN 删除');
     expect(confirm).toContain(strings.deleteOp.irreversibleNote);
@@ -228,7 +261,8 @@ describe('commandRevert（还原）', () => {
   it('确认框列出数量与路径；确认后修改被丢弃', async () => {
     writeFile('mod.txt', 'v2\n');
     vscodeMock.confirmResult = strings.revert.confirmButton;
-    await commandRevert(makeUri(join(wc, 'mod.txt')));
+    await expectSuccessOutputNotice(format(strings.revert.done, { count: '1', path: 'mod.txt' }),
+      () => commandRevert(makeUri(join(wc, 'mod.txt'))));
     const confirm = vscodeMock.warning.find((m) => m.includes('mod.txt'));
     expect(confirm).toContain('1 个路径');
     expect(confirm).toContain(strings.revert.irreversibleNote);
@@ -311,7 +345,8 @@ describe('commandMove（移动）', () => {
   it('输入目标后执行 svn move：登记 A/D 且提交后保留历史', async () => {
     try {
       vscodeMock.inputResult = join(wc, 'renamed.txt');
-      await commandMove(makeUri(join(wc, 'mod.txt')));
+      await expectSuccessOutputNotice(format(strings.move.done, { src: 'mod.txt', dst: 'renamed.txt' }),
+        () => commandMove(makeUri(join(wc, 'mod.txt'))));
       expect(existsSync(join(wc, 'renamed.txt'))).toBe(true);
       expect(existsSync(join(wc, 'mod.txt'))).toBe(false);
       const status = svnCli(['status']);

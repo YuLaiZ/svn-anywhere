@@ -17,7 +17,7 @@ import {
   setOperationRegistryForTest,
 } from '../src/core/operations';
 import { resetPanelRegistry } from '../src/host/panel/host';
-import { disposeOutputChannel, resetOutputState } from '../src/host/output';
+import { disposeOutputChannel, getOutputChannel, resetOutputState } from '../src/host/output';
 import { strings } from '../src/host/i18n';
 
 vi.mock('../src/core/nodeIdentity', async (importOriginal) => {
@@ -137,7 +137,7 @@ const vscodeMock = vi.hoisted(() => ({
   warning: [] as string[],
   confirmResult: undefined as string | undefined,
   config: {} as Record<string, unknown>,
-  outputChannels: [] as Array<{ lines: string[]; shown: number; appendLine(l: string): void; show(): void; dispose(): void }>,
+  outputChannels: [] as Array<{ lines: string[]; shows: boolean[]; appendLine(l: string): void; show(preserveFocus: boolean): void; dispose(): void }>,
 }));
 
 vi.mock('vscode', () => ({
@@ -156,9 +156,9 @@ vi.mock('vscode', () => ({
     createOutputChannel: () => {
       const ch = {
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         appendLine(line: string) { ch.lines.push(line); },
-        show() { ch.shown += 1; },
+        show(preserveFocus: boolean) { ch.shows.push(preserveFocus); },
         dispose() {},
       };
       vscodeMock.outputChannels.push(ch);
@@ -276,6 +276,7 @@ beforeEach(() => {
   vscodeMock.warning.length = 0;
   vscodeMock.confirmResult = undefined;
   vscodeMock.outputChannels.length = 0;
+  vscodeMock.config = {};
   snapshotQueue = [];
   vi.mocked(readNodeIdentity).mockResolvedValue({ ...IDENTITY });
   vi.mocked(readIgnoreSnapshot).mockImplementation(async () => snapshotQueue.shift() ?? snap([]));
@@ -616,7 +617,9 @@ describe('P2 面板：保存', () => {
     }
   });
 
-  it('保存失败保留草稿且不进入提交（后续提交意图被 dirty 状态自然拦截）', async () => {
+  it.each([true, false])('保存失败保留草稿，按 showOutputOnError=%s 显示日志', async (enabled) => {
+    resetOutputState();
+    vscodeMock.config.showOutputOnError = enabled;
     const lab = makeFakeWc();
     try {
       enqueue(snap(['*.log']), snap(['*.log']));
@@ -633,6 +636,9 @@ describe('P2 面板：保存', () => {
       await settle(40);
       const html = panel.lastRender()!.html;
       expect(html).toContain('写回失败，草稿已保留');
+      const channel = getOutputChannel('commit') as unknown as { shows: boolean[] };
+      expect(channel.shows).toEqual(enabled ? [true] : []);
+      expect(vscodeMock.outputChannels.flatMap((output) => output.shows)).toEqual(enabled ? [true] : []);
       // 草稿仍在（.idea 在列表中，保存按钮仍可用）。
       expect(html).toContain('.idea');
       expect(html).toContain('有未保存修改');

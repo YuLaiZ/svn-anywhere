@@ -148,7 +148,7 @@ const vscodeMock = vi.hoisted(() => ({
   config: {} as Record<string, unknown>,
   executedCommands: [] as unknown[][],
   globalState: new Map<string, unknown>(),
-  outputChannels: [] as Array<{ lines: string[]; shown: number; appendLine(l: string): void; show(): void; dispose(): void }>,
+  outputChannels: [] as Array<{ lines: string[]; shows: boolean[]; appendLine(l: string): void; show(preserveFocus: boolean): void; dispose(): void }>,
 }));
 
 vi.mock('vscode', () => ({
@@ -167,9 +167,9 @@ vi.mock('vscode', () => ({
     createOutputChannel: () => {
       const ch = {
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         appendLine(line: string) { ch.lines.push(line); },
-        show() { ch.shown += 1; },
+        show(preserveFocus: boolean) { ch.shows.push(preserveFocus); },
         dispose() {},
       };
       vscodeMock.outputChannels.push(ch);
@@ -450,7 +450,7 @@ describe('P1 提交面板 提交闭环', () => {
     expect((commitCalls()[0]?.[1] ?? []).slice(6)).toEqual(expect.arrayContaining(['src/item.txt', 'src/drop.txt']));
   });
 
-  it('unversioned 默认不勾选；勾选后提交先 add 再 commit，取消确认不 add', async () => {
+  it('unversioned 默认不勾选；勾选后页脚提示待添加，提交先 add 再 commit', async () => {
     vi.mocked(runStatus).mockResolvedValue({
       targetPath: '.',
       entries: [
@@ -468,26 +468,20 @@ describe('P1 提交面板 提交闭环', () => {
     panel.sendIntent({ kind: 'toggleRow', rowId: 'new.txt', selected: true }, 't-1');
     await vi.waitFor(() => {
       const withBadge = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('待添加'));
-      expect(withBadge).toBeDefined();
+      expect(String(withBadge?.html)).toMatch(/<span class="summary"[^>]*>[^<]*待添加 1 项[^<]*<\/span>/);
     });
 
-    // 提交确认取消：不 add。
-    vscodeMock.confirmResult = undefined;
+    // 常规勾选直接提交，先 add（--depth empty，不隐式递归）再 commit。
     panel.sendIntent({ kind: 'syncInput', fieldId: 'message', value: '加新文件', inputRevision: 1 }, 'in-1');
     panel.sendIntent({ kind: 'submit' }, 'sub-1');
-    await vi.waitFor(() => expect(vscodeMock.warning.length).toBeGreaterThan(0));
-    expect(vi.mocked(runOrThrow).mock.calls.some(([, args]) => args[0] === 'add')).toBe(false);
-    expect(commitCalls().length).toBe(0);
-
-    // 确认：先 add（--depth empty，不隐式递归）再 commit。
-    vscodeMock.confirmResult = strings.commit.continueButton;
-    panel.sendIntent({ kind: 'submit' }, 'sub-2');
     await vi.waitFor(() => expect(commitCalls().length).toBeGreaterThan(0));
+    expect(vscodeMock.warning).toEqual([]);
     expect(vi.mocked(runOrThrow).mock.calls.find(([, args]) => args[0] === 'add')?.[1]).toEqual(['add', '--depth', 'empty', '--', 'new.txt']);
     expect((commitCalls()[0]?.[1] ?? []).slice(6)).toEqual(expect.arrayContaining(['new.txt']));
   });
 
-  it('添加失败不继续提交，已添加项保留 A 状态并解释', async () => {
+  it.each([true, false])('添加失败不继续提交，按 showOutputOnError=%s 显示日志', async (enabled) => {
+    vscodeMock.config.showOutputOnError = enabled;
     vi.mocked(runStatus).mockResolvedValue({
       targetPath: '.',
       entries: [
@@ -499,7 +493,6 @@ describe('P1 提交面板 提交闭环', () => {
     const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'bad.txt');
     panel.sendIntent({ kind: 'toggleRow', rowId: 'bad.txt', selected: true }, 't-1');
     panel.sendIntent({ kind: 'syncInput', fieldId: 'message', value: '尝试添加', inputRevision: 1 }, 'in-1');
-    vscodeMock.confirmResult = strings.commit.continueButton;
     vi.mocked(runOrThrow).mockImplementation(async (_svn, args) => {
       if (args[0] === 'add') {
         throw new SvnError({ message: 'svn: E200009: 不能添加', command: args, code: 'E200009' });
@@ -511,7 +504,10 @@ describe('P1 提交面板 提交闭环', () => {
       const failed = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('添加失败'));
       expect(failed).toBeDefined();
     });
-    expect(commitCalls().length).toBe(0);
+    expect(commitCalls()).toHaveLength(0);
+    const channel = getOutputChannel('commit') as unknown as { shows: boolean[] };
+    expect(channel.shows).toEqual(enabled ? [true] : []);
+    expect(vscodeMock.outputChannels.flatMap((output) => output.shows)).toEqual(enabled ? [true] : []);
   });
 
   it('多行说明：syncInput 同步后换行原样进入 --file 临时文件（F91）', async () => {
@@ -530,12 +526,15 @@ describe('P1 提交面板 提交闭环', () => {
     expect(messageFile).toBe('第一行\n第二行');
   });
 
-  it('空说明且开关开启：二次确认后提交；历史在成功后按工作副本保存', async () => {
+  it('空说明直接提交，成功保留面板焦点；非空说明写入历史', async () => {
     const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
-    vscodeMock.confirmResult = strings.commit.continueButton;
+    expect(panel.posted.filter((frame) => frame.type === 'render').at(-1)?.html)
+      .toContain('允许留空；未填写说明将直接提交');
     panel.sendIntent({ kind: 'submit' }, 'sub-1');
-    await vi.waitFor(() => expect(commitCalls().length).toBeGreaterThan(0));
-    expect(vscodeMock.warning).toContainEqual(strings.commit.emptyMessageConfirm);
+    await vi.waitFor(() => expect(vscodeMock.information.some((msg) => msg.includes('提交成功'))).toBe(true));
+    expect(commitCalls()).toHaveLength(1);
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.outputChannels.flatMap((channel) => channel.shows)).toEqual([]);
 
     // 成功提交非空说明 → 历史写入 globalState（按工作副本隔离）。
     // 已提交项从选择移除（mock status 仍返回 modified），重新勾选后再次提交。
@@ -575,6 +574,82 @@ describe('P1 提交面板 提交闭环', () => {
     expect(commitCalls().length).toBe(0);
   });
 
+  it.each(['hidden', 'missing', 'both'] as const)('提交范围风险 %s 合并为单次确认', async (risk) => {
+    const hasMissing = risk !== 'hidden';
+    const hasHidden = risk !== 'missing';
+    const selectedFile = { path: 'a.txt', wcStatus: 'modified' as const, props: 'none' as const, changelist: null };
+    const selectedLog = { ...selectedFile, path: 'b.log' };
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.', entries: [selectedFile, selectedLog], externals: [],
+    });
+    const panel = await openPanelAndWait(wcRoot, 'b.log');
+    if (hasHidden) {
+      panel.sendIntent({ kind: 'setFilter', filterId: 'ext', value: 'value:txt' }, 'filter-txt');
+      await vi.waitFor(() => {
+        const last = panel.posted.filter((m) => m.type === 'render').at(-1);
+        expect(String(last?.html)).not.toContain('data-row-id="b.log"');
+      });
+    }
+    if (hasMissing) {
+      // 提交前重读才发现文件缺失，确认须覆盖即将登记的删除。
+      vi.mocked(runStatus).mockResolvedValue({
+        targetPath: '.',
+        entries: [selectedFile, { ...selectedLog, wcStatus: 'missing' }],
+        externals: [],
+      });
+    }
+    vscodeMock.confirmResult = strings.commit.continueButton;
+    panel.sendIntent({ kind: 'submit' }, 'sub-risk');
+    await vi.waitFor(() => expect(commitCalls()).toHaveLength(1));
+
+    expect(vscodeMock.warning).toHaveLength(1);
+    const confirmation = vscodeMock.warning[0] ?? '';
+    expect(confirmation.includes(strings.panel.reviewMissingNote)).toBe(hasMissing);
+    expect(confirmation.includes('包含 1 项筛选后不可见的已选项')).toBe(hasHidden);
+    expect(vi.mocked(runOrThrow).mock.calls.some(([, args]) => args[0] === 'delete')).toBe(hasMissing);
+  });
+
+  it.each([false, true])('取消包含隐藏已选项的确认（有缺失项=%s）后不执行写操作', async (hasMissing) => {
+    const visible = { path: 'a.txt', wcStatus: 'modified' as const, props: 'none' as const, changelist: null };
+    const hidden = { ...visible, path: 'b.log' };
+    const pendingAdd = { ...visible, path: 'new.txt', wcStatus: 'unversioned' as const };
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.', entries: [visible, hidden, pendingAdd], externals: [],
+    });
+    const panel = await openPanelAndWait(wcRoot, 'b.log');
+    panel.sendIntent({ kind: 'toggleRow', rowId: 'new.txt', selected: true }, 'select-new');
+    panel.sendIntent({ kind: 'setFilter', filterId: 'ext', value: 'value:txt' }, 'filter-txt');
+    await vi.waitFor(() => {
+      const html = String(panel.posted.filter((frame) => frame.type === 'render').at(-1)?.html);
+      expect(html).not.toContain('data-row-id="b.log"');
+      expect(html).toContain('待添加 1 项');
+    });
+    if (hasMissing) {
+      vi.mocked(runStatus).mockResolvedValue({
+        targetPath: '.', entries: [visible, { ...hidden, wcStatus: 'missing' }, pendingAdd], externals: [],
+      });
+    }
+
+    let framesAtConfirmation = 0;
+    vscodeMock.confirmImpl = async () => {
+      framesAtConfirmation = panel.posted.length;
+      return undefined;
+    };
+    panel.sendIntent({ kind: 'submit' }, 'cancel-submit');
+    await vi.waitFor(() => {
+      expect(vscodeMock.warning).toHaveLength(1);
+      const afterCancel = panel.posted.slice(framesAtConfirmation).filter((frame) => frame.type === 'render').at(-1);
+      expect(afterCancel?.html).toContain('data-busy="0"');
+    });
+
+    const confirmation = vscodeMock.warning[0] ?? '';
+    expect(confirmation).toContain('包含 1 项筛选后不可见的已选项');
+    expect(confirmation.includes(strings.panel.reviewMissingNote)).toBe(hasMissing);
+    const writes = vi.mocked(runOrThrow).mock.calls.filter(([, args]) =>
+      ['delete', 'add', 'commit'].includes(args[0] ?? ''));
+    expect(writes).toEqual([]);
+  });
+
   it('纯属性变更：面板展示属性修改徽标并作为提交目标', async () => {
     vi.mocked(runStatus).mockResolvedValue({
       targetPath: '.',
@@ -588,9 +663,11 @@ describe('P1 提交面板 提交闭环', () => {
     panel.sendIntent({ kind: 'submit' }, 'sub-1');
     await vi.waitFor(() => expect(commitCalls().length).toBeGreaterThan(0));
     expect((commitCalls()[0]?.[1] ?? []).slice(6)).toContain('.');
+    expect(vscodeMock.warning).toEqual([]);
   });
 
-  it('提交失败：错误进 banner，说明与勾选保留', async () => {
+  it.each([true, false])('提交失败：显示错误横幅，按 showOutputOnError=%s 显示日志', async (enabled) => {
+    vscodeMock.config.showOutputOnError = enabled;
     const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
     vi.mocked(runOrThrow).mockRejectedValueOnce(
       new SvnError({ message: 'svn: E170001: 认证失败', command: ['commit'], code: 'E170001' }),
@@ -602,6 +679,9 @@ describe('P1 提交面板 提交闭环', () => {
       expect(failed).toBeDefined();
     });
     expect(vscodeMock.errorMessages.some((m) => m.includes('E170001'))).toBe(true);
+    const channel = getOutputChannel('commit') as unknown as { shows: boolean[] };
+    expect(channel.shows).toEqual(enabled ? [true] : []);
+    expect(vscodeMock.outputChannels.flatMap((output) => output.shows)).toEqual(enabled ? [true] : []);
   });
 
   it('行内差异：openDiff 意图走 BASE 读取并打开 vscode.diff', async () => {

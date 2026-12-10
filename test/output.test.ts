@@ -7,30 +7,39 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const vscodeMock = vi.hoisted(() => ({
+  information: vi.fn<(message: string, ...items: string[]) => Promise<string | undefined>>(),
+  showOutputOnError: true,
   channels: [] as Array<{
     title: string;
     lines: string[];
-    shown: number;
+    shows: boolean[];
     disposed: boolean;
     appendLine: (line: string) => void;
-    show: () => void;
+    show: (preserveFocus: boolean) => void;
     dispose: () => void;
   }>,
 }));
 
 vi.mock('vscode', () => ({
+  workspace: {
+    getConfiguration: () => ({
+      get: (key: string, fallback: unknown) =>
+        key === 'showOutputOnError' ? vscodeMock.showOutputOnError : fallback,
+    }),
+  },
   window: {
+    showInformationMessage: vscodeMock.information,
     createOutputChannel: (title: string) => {
       const ch = {
         title,
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         disposed: false,
         appendLine(line: string) {
           ch.lines.push(line);
         },
-        show() {
-          ch.shown += 1;
+        show(preserveFocus: boolean) {
+          ch.shows.push(preserveFocus);
         },
         dispose() {
           ch.disposed = true;
@@ -48,8 +57,10 @@ import {
   logCommand,
   logExitCode,
   logLine,
+  notifyWithOutput,
   resetOutputState,
   showOutput,
+  showOutputOnError,
 } from '../src/host/output';
 
 function channelByTitle(title: string) {
@@ -61,6 +72,33 @@ describe('输出频道生命周期（宿主侧）', () => {
     disposeOutputChannel();
     resetOutputState();
     vscodeMock.channels.length = 0;
+    vscodeMock.information.mockReset();
+    vscodeMock.showOutputOnError = true;
+  });
+
+  it.each([undefined, '查看输出'])('完成通知返回 %s 时按用户选择显示对应频道', async (choice) => {
+    logLine('更新明细', 'update');
+    logLine('提交明细', 'commit');
+    const notification = Promise.resolve(choice);
+    vscodeMock.information.mockReturnValueOnce(notification);
+
+    notifyWithOutput('更新完成', 'update');
+
+    expect(vscodeMock.information).toHaveBeenCalledExactlyOnceWith('更新完成', '查看输出');
+    expect(vscodeMock.channels.flatMap((ch) => ch.shows)).toEqual([]);
+    await notification;
+    expect(channelByTitle('SVN Anywhere · 更新')?.shows).toEqual(choice ? [false] : []);
+    expect(vscodeMock.channels.flatMap((ch) => ch.shows)).toEqual(choice ? [false] : []);
+  });
+
+  it.each([true, false])('失败时按 showOutputOnError=%s 显示对应频道并保留焦点', (enabled) => {
+    vscodeMock.showOutputOnError = enabled;
+    logLine('提交失败明细', 'commit');
+
+    showOutputOnError('commit');
+
+    expect(channelByTitle('SVN Anywhere · 提交')?.shows).toEqual(enabled ? [true] : []);
+    expect(vscodeMock.channels.flatMap((ch) => ch.shows)).toEqual(enabled ? [true] : []);
   });
 
   it('getOutputChannel 同一 kind 复用同一频道实例', () => {

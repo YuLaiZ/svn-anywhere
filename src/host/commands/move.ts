@@ -11,7 +11,7 @@ import { runStatus } from '../../core/status';
 import { runOrThrow } from '../../core/svnCli';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
-import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, showOutput } from '../output';
+import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, notifyWithOutput } from '../output';
 import { resolveWorkingCopyTarget } from './target';
 import { beginDailyWrite, executeRecordedWrite, nodeKindOf, targetRelOf } from './dailyCommon';
 
@@ -85,8 +85,5 @@ export async function commandMove(uri?: vscode.Uri): Promise<void> {
       onExit: logCommand(svnPath, args, target.wcRoot),
     });
   });
-  void vscode.window.showInformationMessage(
-    format(strings.move.done, { src: relPath, dst: dstArg }),
-  );
-  showOutput(false);
+  notifyWithOutput(format(strings.move.done, { src: relPath, dst: dstArg }));
 }

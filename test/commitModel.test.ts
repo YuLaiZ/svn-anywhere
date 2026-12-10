@@ -187,6 +187,7 @@ describe('buildGroupRows 树形构建', () => {
     expect(state.list!.groups?.map((g) => g.id)).toEqual(['local', 'unversioned']);
     expect(state.footer?.primary?.label).toContain('2');
     expect(state.footer?.summary).toContain('待添加 1 项');
+    expect(state.form?.fields[0]?.help).toBe('允许留空；未填写说明将直接提交');
     // unversioned 勾选 → 待添加徽标。
     expect(html).toContain('待添加');
     // changelist 徽标按原值。

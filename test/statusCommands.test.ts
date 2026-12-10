@@ -12,7 +12,7 @@ import { SvnError } from '../src/core/errors';
 import { runStatus } from '../src/core/status';
 import { runUpdate } from '../src/core/update';
 import { runOrThrow } from '../src/core/svnCli';
-import { disposeOutputChannel, getOutputChannel, resetOutputState } from '../src/host/output';
+import { disposeOutputChannel, getOutputChannel, resetOutputState, type OutputKind } from '../src/host/output';
 import { format, strings } from '../src/host/i18n';
 
 vi.mock('../src/core/status', async (importOriginal) => {
@@ -23,7 +23,8 @@ vi.mock('../src/core/update', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/update')>();
   return { ...actual, runUpdate: vi.fn() };
 });
-vi.mock('../src/core/svnCli', () => ({
+vi.mock('../src/core/svnCli', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../src/core/svnCli')>(),
   run: vi.fn(),
   runOrThrow: vi.fn(),
   DEFAULT_TIMEOUT_MS: 120_000,
@@ -31,9 +32,13 @@ vi.mock('../src/core/svnCli', () => ({
 }));
 
 const vscodeMock = vi.hoisted(() => ({
-  channels: [] as Array<{ lines: string[]; shown: number; appendLine: (l: string) => void; show: () => void; dispose: () => void }>,
+  channels: [] as Array<{ lines: string[]; shows: boolean[]; appendLine: (l: string) => void; show: (preserveFocus: boolean) => void; dispose: () => void }>,
   warning: [] as string[],
+  showOutputOnError: true,
   information: [] as string[],
+  noticeButtons: [] as string[][],
+  infoResponse: undefined as Promise<string | undefined> | undefined,
+  warningButtons: [] as string[][],
   /** 模态确认框返回的按钮；undefined 表示用户取消。 */
   confirmResult: undefined as string | undefined,
   /** 非模态警告消息（如冲突提示）按钮点击结果。 */
@@ -67,21 +72,22 @@ vi.mock('vscode', () => ({
     createOutputChannel: () => {
       const ch = {
         lines: [] as string[],
-        shown: 0,
+        shows: [] as boolean[],
         appendLine(line: string) {
           ch.lines.push(line);
         },
-        show() {
-          ch.shown += 1;
+        show(preserveFocus: boolean) {
+          ch.shows.push(preserveFocus);
         },
         dispose() {},
       };
       vscodeMock.channels.push(ch);
       return ch;
     },
-    showInformationMessage: (message: string) => {
+    showInformationMessage: (message: string, ...items: string[]) => {
       vscodeMock.information.push(message);
-      return Promise.resolve(undefined);
+      vscodeMock.noticeButtons.push(items);
+      return vscodeMock.infoResponse ?? Promise.resolve(undefined);
     },
     showWarningMessage: (message: string, ...rest: unknown[]) => {
       vscodeMock.warning.push(message);
@@ -90,6 +96,7 @@ vi.mock('vscode', () => ({
       if (first && typeof first === 'object' && 'modal' in (first as Record<string, unknown>)) {
         return Promise.resolve(vscodeMock.confirmResult);
       }
+      vscodeMock.warningButtons.push(rest.filter((item): item is string => typeof item === 'string'));
       if (typeof first === 'string' && vscodeMock.conflictWarningPending) {
         return vscodeMock.conflictWarningPending;
       }
@@ -122,7 +129,8 @@ vi.mock('vscode', () => ({
     },
   },
   workspace: {
-    getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
+    getConfiguration: () => ({ get: (key: string, fallback: unknown) =>
+      key === 'showOutputOnError' ? vscodeMock.showOutputOnError : fallback }),
     fs: {
       stat: async (uri: { fsPath: string }) => {
         const injected = vscodeMock.fsStatErrors.get(uri.fsPath);
@@ -153,8 +161,9 @@ vi.mock('vscode', () => ({
 
 import { commandShowStatus } from '../src/host/commands/showStatus';
 import { commandRefreshStatus } from '../src/host/commands/refreshStatus';
-import { commandUpdate, updateConflictScope } from '../src/host/commands/update';
+import { commandUpdate, commandUpdateToRevision, updateConflictScope } from '../src/host/commands/update';
 import { commandCleanup } from '../src/host/commands/cleanup';
+import { commandRelocate } from '../src/host/commands/relocate';
 import { setConflictPanelOpener, type ConflictOpenTarget } from '../src/host/commands/conflicts';
 
 const makeUri = (fsPath: string): vscode.Uri => ({ fsPath, scheme: 'file' }) as unknown as vscode.Uri;
@@ -182,6 +191,30 @@ const channelLines = (): string[] => {
   return all;
 };
 
+function outputShows(): boolean[] {
+  return vscodeMock.channels.flatMap((channel) => channel.shows);
+}
+
+function channelShows(kind: OutputKind): boolean[] {
+  return (getOutputChannel(kind) as unknown as { shows: boolean[] }).shows;
+}
+
+function deferOutputChoice(): () => void {
+  let choose!: (value: string) => void;
+  vscodeMock.infoResponse = new Promise((resolve) => { choose = resolve; });
+  return () => choose('查看输出');
+}
+
+async function expectOutputNotice(summary: string, kind: OutputKind, click: () => void): Promise<void> {
+  expect(vscodeMock.information).toEqual([summary]);
+  expect(vscodeMock.noticeButtons).toEqual([['查看输出']]);
+  expect(outputShows()).toEqual([]);
+  click();
+  await vscodeMock.infoResponse;
+  expect(outputShows()).toEqual([false]);
+  expect(channelShows(kind)).toEqual([false]);
+}
+
 vi.mocked(runStatus).mockResolvedValue({ targetPath: '.', entries: [], externals: [] });
 vi.mocked(runUpdate).mockResolvedValue({
   stdout: '', stderr: '', exitCode: 0, items: [], conflicts: [],
@@ -196,7 +229,11 @@ beforeEach(() => {
   vscodeMock.channels.length = 0;
   vscodeMock.warning.length = 0;
   vscodeMock.information.length = 0;
+  vscodeMock.noticeButtons.length = 0;
+  vscodeMock.infoResponse = undefined;
+  vscodeMock.warningButtons.length = 0;
   vscodeMock.confirmResult = undefined;
+  vscodeMock.showOutputOnError = true;
   vscodeMock.warningChoice = undefined;
   vscodeMock.conflictWarningPending = undefined;
   vscodeMock.inputResult = undefined;
@@ -241,7 +278,7 @@ describe('commandShowStatus（显示状态）', () => {
     const output = channelLines().join('\n');
     expect(output).toContain('[modified] src/a.txt');
     expect(output).toContain('[unversioned] src/new.txt');
-    expect(vscodeMock.channels.at(-1)?.shown).toBe(1);
+    expect(vscodeMock.channels.at(-1)?.shows.length).toBe(1);
   });
 
   it('干净副本：频道写「无本地变更」', async () => {
@@ -287,11 +324,9 @@ describe('commandRefreshStatus（刷新状态）', () => {
 });
 
 describe('commandUpdate（更新）', () => {
-  it('确认后执行更新：进度通知、--non-interactive、频道汇总最终 revision', async () => {
+  it('直接更新到 HEAD：无确认和输入框，正常报告进度与最终 revision', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [{ status: 'U', path: 'a.txt' }],
@@ -302,31 +337,36 @@ describe('commandUpdate（更新）', () => {
     await commandUpdate(makeUri(filePath));
 
     expect(vscodeMock.progressCalls).toEqual([
-      strings.update.progressRevision.replace('{target}', filePath).replace('{revision}', 'HEAD'),
+      strings.update.progress.replace('{target}', filePath),
     ]);
     // core 的 runUpdate 内部负责 peg 转义，宿主传原始相对目标数组与归一化版本号。
     expect(vi.mocked(runUpdate)).toHaveBeenCalledWith(
       'svn',
       ['a.txt'],
       expect.objectContaining({ cwd: wcRoot }),
-      'HEAD',
+      undefined,
     );
     const output = channelLines().join('\n');
-    expect(output).toContain('update --non-interactive -r HEAD');
+    expect(output).toContain('update --non-interactive a.txt');
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.inputPrompts).toEqual([]);
+    expect(vscodeMock.channels.flatMap((ch) => ch.shows)).toEqual([]);
+    expect(vscodeMock.information).toEqual([format(strings.update.done, { revision: '5' })]);
     expect(output).toContain('更新完成，当前 revision 5');
   });
 
   it('输入指定版本号：-r 归一化后传给 core 并回显', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
     vscodeMock.inputResult = ' 012 ';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [], finalRevision: 12, conflicts: [],
     });
 
-    await commandUpdate(makeUri(filePath));
+    const click = deferOutputChoice();
+    await commandUpdateToRevision(makeUri(filePath));
+    await expectOutputNotice(format(strings.update.done, { revision: '12' }), 'update', click);
 
     expect(vi.mocked(runUpdate)).toHaveBeenCalledWith(
       'svn',
@@ -335,19 +375,20 @@ describe('commandUpdate（更新）', () => {
       '12',
     );
     expect(channelLines().join('\n')).toContain('update --non-interactive -r 12');
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.inputPrompts).toEqual([strings.update.revisionPrompt]);
   });
 
   it('非法版本号提示后重试，合法值才执行更新', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
     vscodeMock.inputQueue = ['abc', '0', '-1', '3'];
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [], finalRevision: 3, conflicts: [],
     });
 
-    await commandUpdate(makeUri(filePath));
+    await commandUpdateToRevision(makeUri(filePath));
 
     expect(vscodeMock.warning.filter((m) => m === strings.update.revisionInvalid)).toHaveLength(3);
     expect(vscodeMock.inputPrompts).toHaveLength(4);
@@ -365,8 +406,6 @@ describe('commandUpdate（更新）', () => {
     mkdirSync(d1, { recursive: true });
     mkdirSync(d2, { recursive: true });
     writeFileSync(join(d1, 'a.txt'), 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [], finalRevision: 7, conflicts: [],
@@ -378,16 +417,52 @@ describe('commandUpdate（更新）', () => {
       [makeUri(join(d1, 'a.txt')), makeUri(d1), makeUri(join(d1, 'sub')), makeUri(d2)],
     );
 
-    // 确认框列出全部去重后目标，嵌套内层不出现。
-    expect(vscodeMock.warning[0]).toContain(d1);
-    expect(vscodeMock.warning[0]).toContain(d2);
-    expect(vscodeMock.warning[0]).not.toContain(join(d1, 'a.txt'));
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.inputPrompts).toEqual([]);
     expect(vi.mocked(runUpdate)).toHaveBeenCalledWith(
       'svn',
       ['d1', 'd2'],
       expect.objectContaining({ cwd: wcRoot }),
-      'HEAD',
+      undefined,
     );
+  });
+
+  it.each(['success', 'failure', 'conflict'] as const)('跨工作副本多选更新：第二个副本结果为 %s', async (outcome) => {
+    const otherWc = join(wcRoot, 'other-wc');
+    mkdirSync(join(otherWc, '.svn'), { recursive: true });
+    writeFileSync(join(otherWc, '.svn', 'wc.db'), 'fake');
+    const first = join(wcRoot, 'a.txt');
+    const second = join(otherWc, 'b.txt');
+    writeFileSync(first, 'a');
+    writeFileSync(second, 'b');
+    const success = { stdout: '', stderr: '', exitCode: 0, items: [], finalRevision: 5, conflicts: [] };
+    const failure = new SvnError({ message: '更新失败', command: ['update'], exitCode: 1 });
+    const update = vi.mocked(runUpdate);
+    update.mockResolvedValueOnce(success);
+    if (outcome === 'failure') {
+      update.mockRejectedValueOnce(failure);
+    } else {
+      update.mockResolvedValueOnce({ ...success, conflicts: outcome === 'conflict' ? ['b.txt'] : [] });
+    }
+
+    const click = deferOutputChoice();
+    const updating = commandUpdate(makeUri(first), [makeUri(first), makeUri(second)]);
+    if (outcome === 'failure') {
+      await expect(updating).rejects.toBe(failure);
+    } else {
+      await updating;
+    }
+
+    expect(update.mock.calls).toHaveLength(2);
+    expect(update).toHaveBeenNthCalledWith(1, 'svn', ['a.txt'], expect.objectContaining({ cwd: wcRoot }), undefined);
+    expect(update).toHaveBeenNthCalledWith(2, 'svn', ['b.txt'], expect.objectContaining({ cwd: otherWc }), undefined);
+    expect(vscodeMock.warning).toEqual(outcome === 'conflict'
+      ? [format(strings.update.conflicts, { count: '1', paths: 'b.txt' })]
+      : []);
+    const summary = outcome === 'success'
+      ? format(strings.update.batchDone, { count: '2' })
+      : format(strings.update.done, { revision: '5' });
+    await expectOutputNotice(summary, 'update', click);
   });
 
   it('多目标更新多段 revision：频道汇总逐个列出，不折叠为最后值', async () => {
@@ -395,8 +470,6 @@ describe('commandUpdate（更新）', () => {
     const d2 = join(wcRoot, 'd2');
     mkdirSync(d1, { recursive: true });
     mkdirSync(d2, { recursive: true });
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [], finalRevision: 7, finalRevisions: [5, 7], conflicts: [],
@@ -413,8 +486,6 @@ describe('commandUpdate（更新）', () => {
     const d2 = join(wcRoot, 'd2');
     mkdirSync(d1, { recursive: true });
     mkdirSync(d2, { recursive: true });
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [], finalRevision: 7, finalRevisions: [7, 7], conflicts: [],
@@ -430,32 +501,33 @@ describe('commandUpdate（更新）', () => {
   it('版本号输入取消（Esc）：不执行更新', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
     vscodeMock.inputResult = undefined;
 
-    await commandUpdate(makeUri(filePath));
+    await commandUpdateToRevision(makeUri(filePath));
 
     expect(vi.mocked(runUpdate)).not.toHaveBeenCalled();
     expect(vscodeMock.progressCalls).toHaveLength(0);
   });
 
-  it('模态确认取消：不弹版本号输入框，不执行更新', async () => {
-    const filePath = join(wcRoot, 'a.txt');
-    writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = undefined;
+  it('指定版本支持多选，整个选区只输入一次 HEAD', async () => {
+    const d1 = join(wcRoot, 'd1');
+    const d2 = join(wcRoot, 'd2');
+    mkdirSync(d1);
+    mkdirSync(d2);
+    vscodeMock.inputResult = 'head';
 
-    await commandUpdate(makeUri(filePath));
+    await commandUpdateToRevision(makeUri(d1), [makeUri(d1), makeUri(d2)]);
 
-    expect(vscodeMock.inputPrompts).toHaveLength(0);
-    expect(vi.mocked(runUpdate)).not.toHaveBeenCalled();
-    expect(vscodeMock.progressCalls).toHaveLength(0);
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.inputPrompts).toEqual([strings.update.revisionPrompt]);
+    expect(vi.mocked(runUpdate)).toHaveBeenCalledExactlyOnceWith(
+      'svn', ['d1', 'd2'], expect.objectContaining({ cwd: wcRoot }), 'HEAD',
+    );
   });
 
   it('更新产生冲突：频道汇总 revision，弹冲突警告列出文件', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
       items: [{ status: 'C', path: 'a.txt' }],
@@ -469,11 +541,28 @@ describe('commandUpdate（更新）', () => {
     expect(vscodeMock.warning.some((m) => m.includes('1 个冲突') && m.includes('a.txt'))).toBe(true);
   });
 
+  it('冲突警告点「查看输出」后聚焦更新频道', async () => {
+    vi.mocked(runUpdate).mockResolvedValueOnce({
+      stdout: '', stderr: '', exitCode: 0, items: [], conflicts: ['a.txt'],
+    });
+    let choose!: (value: string) => void;
+    vscodeMock.conflictWarningPending = new Promise((resolve) => { choose = resolve; });
+    const updating = commandUpdate(makeUri(wcRoot));
+
+    await vi.waitFor(() => expect(vscodeMock.warningButtons).toEqual([[
+      strings.update.openConflictButton, handleConflictsLabel, '查看输出',
+    ]]));
+    expect(vscodeMock.information).toEqual([]);
+    expect(outputShows()).toEqual([]);
+    choose('查看输出');
+    await updating;
+    expect(outputShows()).toEqual([false]);
+    expect(channelShows('update')).toEqual([false]);
+  });
+
   it('冲突提示点「打开冲突文件」：文件在编辑器打开（vscode.open）', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = strings.update.openConflictButton;
     vscodeMock.fsTypes.set(filePath, 1 /* FileType.File */);
     vi.mocked(runUpdate).mockResolvedValueOnce({
@@ -495,8 +584,6 @@ describe('commandUpdate（更新）', () => {
   it('冲突警告同时提供「处理冲突」：点击只打开 P7 并传本次更新范围，不执行 resolve', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = handleConflictsLabel;
     const opened: ConflictOpenTarget[] = [];
     setConflictPanelOpener((target) => {
@@ -525,8 +612,6 @@ describe('commandUpdate（更新）', () => {
     const d2 = join(base, 'd2');
     mkdirSync(d1, { recursive: true });
     mkdirSync(d2, { recursive: true });
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = handleConflictsLabel;
     const opened: ConflictOpenTarget[] = [];
     setConflictPanelOpener((target) => {
@@ -547,8 +632,6 @@ describe('commandUpdate（更新）', () => {
   it('Summary 报告冲突但未定位路径：警告同样提供「处理冲突」入口', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = handleConflictsLabel;
     const opened: ConflictOpenTarget[] = [];
     setConflictPanelOpener((target) => {
@@ -569,8 +652,6 @@ describe('commandUpdate（更新）', () => {
   it('多个冲突先选文件再打开：QuickPick 按冲突路径选择', async () => {
     const filePath = join(wcRoot, 'b.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = strings.update.openConflictButton;
     vscodeMock.quickPickChoice = 'b.txt';
     vscodeMock.fsTypes.set(join(wcRoot, 'a.txt'), 1);
@@ -595,8 +676,6 @@ describe('commandUpdate（更新）', () => {
   it('树冲突目标是目录：在系统文件管理器定位（revealFileInOS）', async () => {
     const dirPath = join(wcRoot, 'dir');
     mkdirSync(dirPath);
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = strings.update.openConflictButton;
     vscodeMock.fsTypes.set(dirPath, 2 /* FileType.Directory */);
     vi.mocked(runUpdate).mockResolvedValueOnce({
@@ -615,8 +694,6 @@ describe('commandUpdate（更新）', () => {
   });
 
   it('冲突文件本地已缺失：给出提示不报错', async () => {
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = strings.update.openConflictButton;
     vi.mocked(runUpdate).mockResolvedValueOnce({
       stdout: '', stderr: '', exitCode: 0,
@@ -637,8 +714,6 @@ describe('commandUpdate（更新）', () => {
   it('冲突路径 stat 因权限等失败：提示无法访问并附原因，不误述为文件不存在', async () => {
     const lockedPath = join(wcRoot, 'locked.txt');
     writeFileSync(lockedPath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vscodeMock.warningChoice = strings.update.openConflictButton;
     vscodeMock.fsStatErrors.set(
       lockedPath,
@@ -667,8 +742,6 @@ describe('commandUpdate（更新）', () => {
   it('冲突通知等待用户处理期间不持有副本互斥锁：同副本清理可立即执行', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     // 冲突警告挂起：模拟带按钮通知已弹出、用户尚未处理。
     let settleWarning: (value: string | undefined) => void = () => {};
     vscodeMock.conflictWarningPending = new Promise((resolve) => {
@@ -688,8 +761,6 @@ describe('commandUpdate（更新）', () => {
     });
 
     // 同一副本的清理命令不被「工作副本有未完成操作」拒绝，正常执行 svn cleanup
-    // （断言用完整前缀，避免误命中 cleanup 确认框自身的「未完成操作日志」文案）。
-    vscodeMock.confirmResult = strings.cleanup.confirmButton;
     const runCallsBefore = vi.mocked(runOrThrow).mock.calls.length;
     const warningBeforeCleanup = vscodeMock.warning.length;
     await commandCleanup(makeUri(wcRoot));
@@ -707,8 +778,6 @@ describe('commandUpdate（更新）', () => {
   it('svn 失败（SvnError CANCELLED 以外的取消由进度触发）：异常向上传播交给统一收口', async () => {
     const filePath = join(wcRoot, 'a.txt');
     writeFileSync(filePath, 'x');
-    vscodeMock.confirmResult = strings.update.confirmButton;
-    vscodeMock.inputResult = 'HEAD';
     vi.mocked(runUpdate).mockRejectedValueOnce(
       new SvnError({ message: '已被取消', command: ['update'], code: 'CANCELLED' }),
     );
@@ -737,15 +806,17 @@ describe('updateConflictScope（更新目标 → P7 扫描范围）', () => {
 });
 
 describe('commandCleanup（清理）', () => {
-  it('模态确认后执行 cleanup：目标转义、频道写完成行', async () => {
+  it('直接执行 cleanup：目标转义、频道写完成行', async () => {
     const filePath = join(wcRoot, 'dir@2');
     mkdirSync(join(wcRoot, 'dir@2'));
-    vscodeMock.confirmResult = strings.cleanup.confirmButton;
     vi.mocked(runOrThrow).mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 });
 
+    const click = deferOutputChoice();
     await commandCleanup(makeUri(filePath));
+    await expectOutputNotice(strings.cleanup.done, 'other', click);
 
-    expect(vscodeMock.warning.some((m) => m.includes('svn cleanup'))).toBe(true);
+    expect(vscodeMock.warning).toEqual([]);
+    expect(vscodeMock.inputPrompts).toEqual([]);
     expect(vscodeMock.progressCalls).toEqual([strings.cleanup.progress.replace('{target}', filePath)]);
     expect(vi.mocked(runOrThrow)).toHaveBeenCalledWith(
       'svn',
@@ -755,19 +826,57 @@ describe('commandCleanup（清理）', () => {
     expect(channelLines().join('\n')).toContain(strings.cleanup.done);
   });
 
-  it('模态确认取消：不执行 cleanup', async () => {
+  it('取消选择目标：不执行 cleanup', async () => {
     vscodeMock.confirmResult = undefined;
     const before = vi.mocked(runOrThrow).mock.calls.length;
-    await commandCleanup(makeUri(wcRoot));
+    await commandCleanup();
     expect(vi.mocked(runOrThrow).mock.calls.length).toBe(before);
     expect(vscodeMock.progressCalls).toHaveLength(0);
   });
 
   it('svn 失败：异常向上传播交给统一收口', async () => {
-    vscodeMock.confirmResult = strings.cleanup.confirmButton;
     vi.mocked(runOrThrow).mockRejectedValueOnce(
       new SvnError({ message: 'svn: E155007: 出错', command: ['cleanup'], code: 'E155007' }),
     );
     await expect(commandCleanup(makeUri(wcRoot))).rejects.toBeInstanceOf(SvnError);
+  });
+});
+
+describe('commandRelocate（重定位）', () => {
+  it('重定位成功后点击查看输出才聚焦频道', async () => {
+    vscodeMock.confirmResult = strings.relocate.confirmButton;
+    vscodeMock.inputResult = 'file:///different-repo';
+    vi.mocked(runOrThrow)
+      .mockResolvedValueOnce({ stdout: 'file:///original-repo', stderr: '', exitCode: 0 })
+      .mockResolvedValueOnce({ stdout: '', stderr: '', exitCode: 0 });
+
+    const click = deferOutputChoice();
+    await commandRelocate(makeUri(wcRoot));
+
+    expect(vi.mocked(runOrThrow)).toHaveBeenCalledWith(
+      'svn', ['relocate', '--non-interactive', 'file:///different-repo', wcRoot], expect.any(Object),
+    );
+    await expectOutputNotice(strings.relocate.done, 'other', click);
+  });
+
+  it.each([true, false])('失败时按 showOutputOnError=%s 显示日志并保留焦点', async (enabled) => {
+    vscodeMock.showOutputOnError = enabled;
+    vscodeMock.confirmResult = strings.relocate.confirmButton;
+    vscodeMock.inputResult = 'file:///different-repo';
+    vi.mocked(runOrThrow)
+      .mockResolvedValueOnce({ stdout: 'file:///original-repo', stderr: '', exitCode: 0 })
+      .mockRejectedValueOnce(new SvnError({
+        message: '仓库 UUID 不匹配', command: ['relocate'], exitCode: 1, stderr: 'UUID mismatch',
+      }));
+
+    await commandRelocate(makeUri(wcRoot));
+
+    expect(vi.mocked(runOrThrow)).toHaveBeenCalledWith(
+      'svn', ['relocate', '--non-interactive', 'file:///different-repo', wcRoot], expect.any(Object),
+    );
+    expect(vscodeMock.channels.flatMap((ch) => ch.shows)).toEqual(enabled ? [true] : []);
+    expect(vscodeMock.warning.at(-1)).toContain('仓库 UUID 不匹配');
+    expect(channelLines().join('\n')).toContain('UUID mismatch');
+    expect(vscodeMock.information).toEqual([]);
   });
 });
