@@ -22,14 +22,13 @@ export function parseCommitOutput(text: string): CommitResult {
  * 避免多行/特殊字符的 shell 与编码问题；路径以副本根为基准的相对路径，
  * 含 @ 的路径做 peg 转义。
  */
-export function buildCommitArgs(messageFile: string, paths: string[]): string[] {
+export function buildCommitArgs(messageFile: string | undefined, paths: string[]): string[] {
   return [
     'commit',
     '--non-interactive',
-    '--file',
-    messageFile,
-    '--encoding',
-    'UTF-8',
+    ...(messageFile === undefined ? ['-m', ''] : ['--file', messageFile, '--encoding', 'UTF-8']),
+    // 目录默认递归，会提前提交后续批次甚至未选中的子项。
+    '--depth', 'empty', '--',
     ...paths.map((p) => escapePeg(p)),
   ];
 }

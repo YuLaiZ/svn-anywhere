@@ -199,8 +199,8 @@ function snapshotFiles(): string[] {
 const asUri = (fsPath: string): vscode.Uri => ({ fsPath }) as unknown as vscode.Uri;
 
 /** 真实构造的快照（含真实 digest 输入形态）与夹具常量等价即可。 */
-function realSnapshotOf(dir: string): ImportSnapshot {
-  return enumerationToSnapshot(enumerateImportSource(dir));
+async function realSnapshotOf(dir: string): Promise<ImportSnapshot> {
+  return enumerationToSnapshot(await enumerateImportSource(dir));
 }
 
 /* --------------------------- 证据命令 XML 夹具 --------------------------- */
@@ -1203,7 +1203,7 @@ describe('快照摘要口径（与枚举器一致）', () => {
       throw new Error(`未预期的命令: ${args.join(' ')}`);
     });
 
-    const snapshot = realSnapshotOf(dir);
+    const snapshot = await realSnapshotOf(dir);
     await startImportTask(baseInput({ sourceDir: dir, snapshot, entryKey: dir })).done;
     const prepared = store.savedRecords.find((record) => record.phase === 'prepared') as OperationRecord;
     expect(prepared.importIntent?.summary).toEqual({ fileCount: 2, totalBytes: 15 });

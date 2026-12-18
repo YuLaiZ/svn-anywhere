@@ -15,7 +15,7 @@ import { commandDiskUsage } from './diskUsage';
 import { commandExportDirectory } from './exportDir';
 import { commandTestCredentials } from './credentials';
 import { commandClearSessionCredentials } from './clearSessionCredentials';
-import { commandRecoverOperation } from './recoverOperation';
+import { commandRecoverOperation, continueRecovery } from './recoverOperation';
 import { commandDepth, setDepthPanelContext } from '../panel/panels/depth';
 import { commandMergePreview, setMergePanelContext } from '../panel/panels/merge';
 import { commandEditProperties, setPropertyPanelContext } from '../panel/panels/properties';
@@ -23,7 +23,7 @@ import { commandShowLocks, setLockPanelContext } from '../panel/panels/locks';
 import { commandEditIgnore } from './ignore';
 import { commandImportLocal } from './importDir';
 import { commandMove } from './move';
-import { type CommandHandler, registerCommand } from './registry';
+import { setCleanupRecoveryContinuation, type CommandHandler, registerCommand } from './registry';
 import { commandRelocate } from './relocate';
 import { commandSwitchWorkingCopy } from './switch';
 import { commandCopyRemoteUrl, commandShowRemoteInfo } from './remoteInfo';
@@ -117,6 +117,9 @@ export async function registerAllCommands(context: vscode.ExtensionContext): Pro
   // 未完成操作记录跨会话恢复限制（写锁在面板打开时生效）。
   // M1 分诊日志接入 update 频道（core 不依赖 vscode，经注入钩子输出）。
   setOperationTriageLogSink((line) => logLine(line, 'update'));
+  // E155004 弹窗「执行清理」的专用恢复接续（恢复模块经面板依赖 registry，
+  // 反向静态引用会循环，所以由命令总表注入；二次 activate 幂等覆盖）。
+  setCleanupRecoveryContinuation(continueRecovery);
   // 每次 activate 都重载：记录可能被另一窗口写入同一 globalState，
   // 重跑 loadPending 是幂等的（active 收窄幂等、对运行登记中的键跳过陈旧化）。
   const helper = context.extensionUri?.fsPath && join(context.extensionUri.fsPath, 'out', 'workspace-lock');

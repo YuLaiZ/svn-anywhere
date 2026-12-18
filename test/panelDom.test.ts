@@ -268,6 +268,65 @@ describe('事件委托 → 意图', () => {
     app2.dispose();
   });
 
+  it('分组折叠/再显示/显示全部按钮发送带 groupId 的意图；disabled 时不发送', () => {
+    const base = stateOf();
+    const groupedList = {
+      ...base.list!,
+      rows: [],
+      groups: [{
+        id: 'local',
+        label: '本地变更',
+        totalCount: 5,
+        eligibleCount: 5,
+        selectedCount: 2,
+        collapsed: false,
+        more: { remaining: 3, nextSize: 2 },
+      }],
+    };
+    const { app, sent } = setup({ list: groupedList });
+    document.querySelector<HTMLButtonElement>('[data-intent="toggleGroupFold"]')?.click();
+    document.querySelector<HTMLButtonElement>('[data-intent="showMoreGroup"]')?.click();
+    document.querySelector<HTMLButtonElement>('[data-intent="showAllGroup"]')?.click();
+    const intents = sent
+      .filter((m) => (m as { type?: string }).type === 'intent')
+      .map((m) => (m as { intent: Record<string, unknown> }).intent);
+    expect(intents).toEqual([
+      { kind: 'toggleGroupFold', groupId: 'local' },
+      { kind: 'showMoreGroup', groupId: 'local' },
+      { kind: 'showAllGroup', groupId: 'local' },
+    ]);
+    app.dispose();
+
+    // 占用/写锁定帧：三个新按钮存在且禁用，点击不产生任何意图（夹具必须
+    // 展开 + 带 more，否则按钮不渲染、断言空转恒真）。
+    for (const lock of [{ busy: true, writeLocked: false }, { busy: false, writeLocked: true }]) {
+      const { app: lockedApp, sent: lockedSent } = setup({ list: groupedList, ...lock });
+      for (const intent of ['toggleGroupFold', 'showMoreGroup', 'showAllGroup']) {
+        const button = document.querySelector<HTMLButtonElement>(`[data-intent="${intent}"]`);
+        expect(button, intent).not.toBeNull();
+        expect(button?.disabled, intent).toBe(true);
+        button?.click();
+      }
+      expect(lockedSent.filter((m) => (m as { type?: string }).type === 'intent')).toHaveLength(0);
+      lockedApp.dispose();
+    }
+  });
+
+  it('行复选框 click 只做禁用守卫：意图恰好一条 change 形态（无 groupId 变体）', () => {
+    const { app, sent } = setup();
+    const box = document.querySelector<HTMLInputElement>('input[data-row-id="a.ts"][data-intent="toggleRow"]');
+    // 真实点击（jsdom 激活行为派发 change）。回归形态：click 先发缺 rowId 的
+    // groupId 变体（宿主拒绝），随后 change 再发正确意图 → 共 2 条；修复后
+    // click 处理器只做守卫，激活产生的 change 是唯一意图来源 → 恰好 1 条。
+    box!.click();
+    const intents = sent
+      .filter((m) => (m as { type?: string }).type === 'intent')
+      .map((m) => (m as { intent: Record<string, unknown> }).intent);
+    expect(intents).toEqual([{ kind: 'toggleRow', rowId: 'a.ts', selected: true }]);
+    expect(intents.some((item) => item.kind === 'toggleRow' && 'groupId' in item)).toBe(false);
+    app.dispose();
+  });
+
   it('disabled 控件不产生意图', () => {
     const { app, sent } = setup();
     const disabledButton = document.querySelector<HTMLButtonElement>('[data-item-id="b.txt"][data-intent="openDiff"]');

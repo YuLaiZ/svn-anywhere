@@ -43,18 +43,20 @@ vi.mock('../src/core/svnCli', async (importOriginal) => {
 });
 
 // lstat 失败注入（真实形态：readdir 与 lstat 之间条目消失）：模块级开关，
-// 未设路径时 lstatSync 原样透传，不影响其他用例。
+// 未设路径时异步 lstat 原样透传，不影响其他用例。
 const lstatFailPath = vi.hoisted(() => ({ path: undefined as string | undefined }));
-vi.mock('node:fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs')>();
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
   return {
     ...actual,
-    lstatSync: ((p: import('node:fs').PathLike) => {
+    // 枚举器已异步化；沿用 lstatFailPath 注入真实的 readdir/lstat 竞态形态。
+    lstat: ((p: import('node:fs').PathLike) => {
       if (lstatFailPath.path !== undefined && String(p) === lstatFailPath.path) {
         throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${String(p)}'`), { code: 'ENOENT' });
       }
-      return actual.lstatSync(p);
-    }) as typeof actual.lstatSync,
+      return Promise.resolve(fs.lstatSync(p));
+    }) as typeof actual.lstat,
   };
 });
 
@@ -81,7 +83,10 @@ afterEach(() => {
   vi.mocked(runOrThrow).mockReset();
 });
 
-function entryOf(enumeration: ReturnType<typeof enumerateImportSource>, path: string): ImportSourceEntry {
+async function entryOf(
+  enumeration: Awaited<ReturnType<typeof enumerateImportSource>>,
+  path: string,
+): Promise<ImportSourceEntry> {
   const entry = enumeration.entries.find((e) => e.path === path);
   expect(entry, `缺少条目 ${path}`).toBeDefined();
   return entry as ImportSourceEntry;
@@ -92,7 +97,7 @@ function entryOf(enumeration: ReturnType<typeof enumerateImportSource>, path: st
 // ---------------------------------------------------------------------------
 
 describe('enumerateImportSource', () => {
-  it('目录清单含空目录；entries 全字段 schema；摘要计数口径（ignored 不入 fileCount/totalBytes）', () => {
+  it('目录清单含空目录；entries 全字段 schema；摘要计数口径（ignored 不入 fileCount/totalBytes）', async () => {
     const dir = makeTempDir('svn-anywhere-imp-enum-');
     writeFileSync(join(dir, 'a.txt'), 'hello');
     mkdirSync(join(dir, 'sub'));
@@ -100,16 +105,16 @@ describe('enumerateImportSource', () => {
     mkdirSync(join(dir, 'empty'));
     writeFileSync(join(dir, 'ignored.log'), 'xxx');
 
-    const result = enumerateImportSource(dir, { ignorePatterns: ['*.log'] });
+    const result = await enumerateImportSource(dir, { ignorePatterns: ['*.log'] });
 
     expect(result.dirs).toEqual(['empty', 'sub']);
     expect(result.entries.map((e) => e.path)).toEqual(['a.txt', 'empty', 'ignored.log', 'sub', 'sub/b.txt']);
-    const file = entryOf(result, 'a.txt');
+    const file = await entryOf(result, 'a.txt');
     expect(file).toMatchObject({ kind: 'file', ignored: false, unreadable: false, nested: false, unsupported: false });
     expect(file.size).toBe(5);
     expect(typeof file.mtimeMs).toBe('number');
-    expect(entryOf(result, 'empty')).toMatchObject({ kind: 'dir', ignored: false });
-    expect(entryOf(result, 'ignored.log')).toMatchObject({ kind: 'file', ignored: true });
+    expect(await entryOf(result, 'empty')).toMatchObject({ kind: 'dir', ignored: false });
+    expect(await entryOf(result, 'ignored.log')).toMatchObject({ kind: 'file', ignored: true });
     // fileCount/totalBytes 只计 file|symlink 且 ignored=false；忽略项只进 ignoredCount。
     expect(result.summary.fileCount).toBe(2);
     expect(result.summary.totalBytes).toBe(11);
@@ -118,18 +123,18 @@ describe('enumerateImportSource', () => {
     expect(result.blockers).toEqual([]);
   });
 
-  it('符号链接单列 kind=symlink（不跟随、计入 fileCount）', () => {
+  it('符号链接单列 kind=symlink（不跟随、计入 fileCount）', async () => {
     const dir = makeTempDir('svn-anywhere-imp-sym-');
     writeFileSync(join(dir, 'target.txt'), 'data');
     symlinkSync('target.txt', join(dir, 'link'));
-    const result = enumerateImportSource(dir);
-    expect(entryOf(result, 'link')).toMatchObject({ kind: 'symlink', unsupported: false });
+    const result = await enumerateImportSource(dir);
+    expect(await entryOf(result, 'link')).toMatchObject({ kind: 'symlink', unsupported: false });
     expect(result.summary.symlinkCount).toBe(1);
     expect(result.summary.fileCount).toBe(2);
     expect(result.blockers).toEqual([]);
   });
 
-  it('FIFO 等特殊节点 → kind=special + unsupported → 阻止导入', () => {
+  it('FIFO 等特殊节点 → kind=special + unsupported → 阻止导入', async () => {
     const dir = makeTempDir('svn-anywhere-imp-fifo-');
     let hasMkfifo = true;
     try {
@@ -140,9 +145,9 @@ describe('enumerateImportSource', () => {
     if (hasMkfifo) {
       execSync(`mkfifo ${JSON.stringify(join(dir, 'pipe'))}`);
     }
-    const result = enumerateImportSource(dir);
+    const result = await enumerateImportSource(dir);
     if (hasMkfifo) {
-      expect(entryOf(result, 'pipe')).toMatchObject({ kind: 'special', unsupported: true });
+      expect(await entryOf(result, 'pipe')).toMatchObject({ kind: 'special', unsupported: true });
       expect(result.summary.specialItemCount).toBe(1);
       expect(result.summary.unsupportedCount).toBe(1);
       expect(result.blockers).toContain('unsupported');
@@ -165,10 +170,10 @@ describe('enumerateImportSource', () => {
     // 对 gone.txt 注入 lstat 失败（真实形态：readdir 与 lstat 之间条目消失）。
     lstatFailPath.path = join(dir, 'gone.txt');
     try {
-      const result = enumerateImportSource(dir);
+      const result = await enumerateImportSource(dir);
       // lstat 失败：kind 以 special 占位、非 ignored 标 unreadable 阻止导入；
       // 但「无法分类」不是 FIFO/socket/设备——specialItemCount 不计。
-      expect(entryOf(result, 'gone.txt')).toMatchObject({ kind: 'special', unreadable: true, unsupported: false });
+      expect(await entryOf(result, 'gone.txt')).toMatchObject({ kind: 'special', unreadable: true, unsupported: false });
       expect(result.summary.specialItemCount).toBe(hasMkfifo ? 1 : 0);
       expect(result.summary.unreadableCount).toBe(1);
       expect(result.blockers).toContain('unreadable');
@@ -177,33 +182,33 @@ describe('enumerateImportSource', () => {
     }
   });
 
-  it('名称含控制字符的任意类型条目 → unsupported（不标 kind=special）', () => {
+  it('名称含控制字符的任意类型条目 → unsupported（不标 kind=special）', async () => {
     const dir = makeTempDir('svn-anywhere-imp-ctrl-');
     writeFileSync(join(dir, 'ctrl\u0001name'), 'x');
     writeFileSync(join(dir, 'del\u007f'), 'y');
-    const result = enumerateImportSource(dir);
-    expect(entryOf(result, 'ctrl\u0001name')).toMatchObject({ kind: 'file', unsupported: true });
-    expect(entryOf(result, 'del\u007f')).toMatchObject({ kind: 'file', unsupported: true });
+    const result = await enumerateImportSource(dir);
+    expect(await entryOf(result, 'ctrl\u0001name')).toMatchObject({ kind: 'file', unsupported: true });
+    expect(await entryOf(result, 'del\u007f')).toMatchObject({ kind: 'file', unsupported: true });
     expect(result.summary.specialItemCount).toBe(0);
     expect(result.summary.unsupportedCount).toBe(2);
     expect(result.blockers).toEqual(['unsupported']);
   });
 
-  it('子树出现 .svn → 嵌套副本标注并阻止；.svn 内部不深入', () => {
+  it('子树出现 .svn → 嵌套副本标注并阻止；.svn 内部不深入', async () => {
     const dir = makeTempDir('svn-anywhere-imp-nested-');
     writeFileSync(join(dir, 'a.txt'), 'x');
     mkdirSync(join(dir, 'inner'));
     mkdirSync(join(dir, 'inner', '.svn'));
     writeFileSync(join(dir, 'inner', '.svn', 'wc.db'), 'meta');
-    const result = enumerateImportSource(dir);
-    expect(entryOf(result, 'inner/.svn')).toMatchObject({ kind: 'dir', nested: true });
+    const result = await enumerateImportSource(dir);
+    expect(await entryOf(result, 'inner/.svn')).toMatchObject({ kind: 'dir', nested: true });
     // .svn 内部条目不进清单。
     expect(result.entries.some((e) => e.path.startsWith('inner/.svn/'))).toBe(false);
     expect(result.summary.nestedCount).toBe(1);
     expect(result.blockers).toEqual(['nested']);
   });
 
-  it('不可读目录 → unreadable 标注并阻止；不可读文件 → unreadable 标注并阻止', () => {
+  it('不可读目录 → unreadable 标注并阻止；不可读文件 → unreadable 标注并阻止', async () => {
     const dir = makeTempDir('svn-anywhere-imp-unread-');
     mkdirSync(join(dir, 'locked-dir'));
     writeFileSync(join(dir, 'locked-dir', 'x.txt'), 'x');
@@ -212,15 +217,15 @@ describe('enumerateImportSource', () => {
     chmodSync(join(dir, 'locked-file.txt'), 0o000);
     chmodRestore.push(join(dir, 'locked-dir'), join(dir, 'locked-file.txt'));
 
-    const result = enumerateImportSource(dir);
-    expect(entryOf(result, 'locked-dir')).toMatchObject({ kind: 'dir', unreadable: true });
+    const result = await enumerateImportSource(dir);
+    expect(await entryOf(result, 'locked-dir')).toMatchObject({ kind: 'dir', unreadable: true });
     expect(result.entries.some((e) => e.path === 'locked-dir/x.txt')).toBe(false);
-    expect(entryOf(result, 'locked-file.txt')).toMatchObject({ kind: 'file', unreadable: true });
+    expect(await entryOf(result, 'locked-file.txt')).toMatchObject({ kind: 'file', unreadable: true });
     expect(result.summary.unreadableCount).toBe(2);
     expect(result.blockers).toContain('unreadable');
   });
 
-  it('global-ignores 目录命中：整棵子树递归标注 ignored、不计入计数、不阻断', () => {
+  it('global-ignores 目录命中：整棵子树递归标注 ignored、不计入计数、不阻断', async () => {
     const dir = makeTempDir('svn-anywhere-imp-sub-');
     mkdirSync(join(dir, 'build'));
     writeFileSync(join(dir, 'build', 'out.txt'), 'x');
@@ -229,12 +234,12 @@ describe('enumerateImportSource', () => {
     mkdirSync(join(dir, 'build', 'empty-child'));
     writeFileSync(join(dir, 'keep.txt'), 'z');
 
-    const result = enumerateImportSource(dir, { ignorePatterns: ['build'] });
+    const result = await enumerateImportSource(dir, { ignorePatterns: ['build'] });
 
     for (const path of ['build', 'build/out.txt', 'build/deep', 'build/deep/out2.txt', 'build/empty-child']) {
-      expect(entryOf(result, path).ignored).toBe(true);
+      expect((await entryOf(result, path)).ignored).toBe(true);
     }
-    expect(entryOf(result, 'keep.txt').ignored).toBe(false);
+    expect((await entryOf(result, 'keep.txt')).ignored).toBe(false);
     // ignored 目录不进目录清单（核实的目录子集断言以此为准）。
     expect(result.dirs).toEqual([]);
     expect(result.summary.fileCount).toBe(1);
@@ -242,33 +247,77 @@ describe('enumerateImportSource', () => {
     expect(result.blockers).toEqual([]);
   });
 
-  it('ignored 子树内不再检测 nested/unsupported（不进导入集合，不影响预览=实际）', () => {
+  it('ignored 子树内不再检测 nested/unsupported（不进导入集合，不影响预览=实际）', async () => {
     const dir = makeTempDir('svn-anywhere-imp-ignnested-');
     mkdirSync(join(dir, 'build'), { recursive: true });
     mkdirSync(join(dir, 'build', '.svn'));
     writeFileSync(join(dir, 'build', 'ctrl\u0001'), 'x');
-    const result = enumerateImportSource(dir, { ignorePatterns: ['build'] });
-    expect(entryOf(result, 'build/.svn').nested).toBe(false);
-    expect(entryOf(result, 'build/ctrl\u0001').unsupported).toBe(false);
+    const result = await enumerateImportSource(dir, { ignorePatterns: ['build'] });
+    expect((await entryOf(result, 'build/.svn')).nested).toBe(false);
+    expect((await entryOf(result, 'build/ctrl\u0001')).unsupported).toBe(false);
     expect(result.blockers).toEqual([]);
   });
 
-  it('源目录不存在 / 不是目录 / 自身不可读时抛错', () => {
-    expect(() => enumerateImportSource(join(tmpdir(), 'svn-anywhere-no-such-dir-xyz')))
-      .toThrow(/无法读取源目录|不存在/);
+  it('源目录不存在 / 不是目录 / 自身不可读时抛错', async () => {
+    await expect(enumerateImportSource(join(tmpdir(), 'svn-anywhere-no-such-dir-xyz')))
+      .rejects.toThrow(/无法读取源目录|不存在/);
     const dir = makeTempDir('svn-anywhere-imp-notdir-');
     const filePath = join(dir, 'plain.txt');
     writeFileSync(filePath, 'x');
-    expect(() => enumerateImportSource(filePath)).toThrow(/不是目录/);
+    await expect(enumerateImportSource(filePath)).rejects.toThrow(/不是目录/);
   });
 
-  it('枚举产物按 path 字典序稳定排序', () => {
+  it('已中止的 AbortSignal → CANCELLED SvnError', async () => {
+    const dir = makeTempDir('svn-anywhere-imp-cancelled-');
+    writeFileSync(join(dir, 'a.txt'), 'x');
+    const signal = AbortSignal.abort();
+    await expect(enumerateImportSource(dir, { signal })).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(SvnError);
+      expect(err).toMatchObject({
+        name: 'SvnError',
+        message: 'SVN 操作已取消',
+        code: 'CANCELLED',
+        command: ['import-enum', dir],
+        cwd: dir,
+      });
+      return true;
+    });
+  });
+
+  it('大目录枚举期间让出事件循环且计数完整', async () => {
+    const dir = makeTempDir('svn-anywhere-imp-yield-');
+    for (let index = 0; index < 1000; index += 1) {
+      writeFileSync(join(dir, `${String(index).padStart(4, '0')}.txt`), 'x');
+    }
+    let enumerationDone = false;
+    const enumeration = enumerateImportSource(dir).finally(() => {
+      enumerationDone = true;
+    });
+    // 1000 项必然经过 200 项让出点；若探针触发前枚举已完成，说明没有让出。
+    const probe = new Promise<void>((resolve, reject) => {
+      setTimeout(() => {
+        if (enumerationDone) {
+          reject(new Error('枚举完成前探针未获得事件循环执行机会'));
+        } else {
+          resolve();
+        }
+      }, 0);
+    });
+    await probe;
+    const result = await enumeration;
+    expect(result.entries).toHaveLength(1000);
+    expect(result.dirs).toEqual([]);
+    expect(result.summary.fileCount).toBe(1000);
+    expect(result.blockers).toEqual([]);
+  });
+
+  it('枚举产物按 path 字典序稳定排序', async () => {
     const dir = makeTempDir('svn-anywhere-imp-order-');
     writeFileSync(join(dir, 'b.txt'), 'x');
     writeFileSync(join(dir, 'a.txt'), 'x');
     mkdirSync(join(dir, 'z'));
-    const first = enumerateImportSource(dir);
-    const second = enumerateImportSource(dir);
+    const first = await enumerateImportSource(dir);
+    const second = await enumerateImportSource(dir);
     expect(first.entries.map((e) => e.path)).toEqual(['a.txt', 'b.txt', 'z']);
     expect(serializeSnapshot(enumerationToSnapshot(first))).toBe(serializeSnapshot(enumerationToSnapshot(second)));
   });

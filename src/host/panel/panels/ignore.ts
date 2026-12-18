@@ -41,6 +41,7 @@ import { readSvnPath, readTimeoutMs } from '../../config';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine, showOutputOnError } from '../../output';
 import { authRunOptions } from '../../auth';
+import { failureDetail } from '../../errorGuide';
 import { confirmModal } from '../../ui/confirm';
 import { resolveWorkingCopyTarget } from '../../commands/target';
 import { createPanel, type PanelHandle } from '../host';
@@ -367,7 +368,7 @@ async function loadSession(
       return;
     }
     session.phase = 'loadError';
-    session.error = err instanceof Error ? err.message : String(err);
+    session.error = failureDetail(err);
     pushRender();
   }
 }
@@ -624,7 +625,7 @@ async function saveIgnore(sessionId: string): Promise<boolean> {
       }
     }
     s.phase = 'ready';
-    s.error = err instanceof Error ? err.message : String(err);
+    s.error = failureDetail(err);
     s.errorKind = 'save';
     await registry.finish(operationId);
     if (activeOperationId === operationId) {
@@ -685,7 +686,7 @@ async function submitIgnore(sessionId: string): Promise<void> {
     }
   } catch (err) {
     s.phase = 'ready';
-    s.error = err instanceof Error ? err.message : String(err);
+    s.error = failureDetail(err);
     s.errorKind = 'commit';
     pushRender();
     showOutputOnError('commit');
@@ -827,7 +828,7 @@ async function confirmCommitFailure(
   }
   cleanupTempDir();
   s.phase = 'ready';
-  const message = err instanceof Error ? err.message : String(err);
+  const message = failureDetail(err);
   const outOfDate = err instanceof SvnError && /E160028|out of date/i.test(err.stderr || err.message);
   s.error = outOfDate ? `${message}\n${strings.ignorePanel.outOfDateHint}` : message;
   s.errorKind = 'commit';
@@ -1116,7 +1117,7 @@ async function resolveUnknown(sessionId: string): Promise<void> {
       }
       s.phase = 'unknown';
       s.notice = strings.ignorePanel.noticeVerifyStillUnknown;
-      s.error = err instanceof Error ? err.message : String(err);
+      s.error = failureDetail(err);
       pushRender();
     }
     return;

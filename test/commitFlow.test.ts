@@ -25,7 +25,7 @@ import {
   type OperationKind,
   type OperationRecord,
 } from '../src/core/operations';
-import { strings } from '../src/host/i18n';
+import { format, strings } from '../src/host/i18n';
 
 vi.mock('../src/core/status', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/status')>();
@@ -129,6 +129,21 @@ function makeFakePanel(viewType: string, title: string): FakePanel {
   };
   return panel;
 }
+
+const fsPromisesProbe = vi.hoisted(() => ({ failLstatPath: undefined as string | undefined }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    lstat: (async (path: import('node:fs').PathLike) => {
+      const value = String(path);
+      if (fsPromisesProbe.failLstatPath !== undefined && value === fsPromisesProbe.failLstatPath) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, lstat '${value}'`), { code: 'ENOENT' });
+      }
+      return actual.lstat(path);
+    }) as typeof actual.lstat,
+  };
+});
 
 const vscodeMock = vi.hoisted(() => ({
   panels: [] as FakePanel[],
@@ -287,6 +302,7 @@ beforeEach(() => {
   vscodeMock.quickPickChoice = undefined;
   vscodeMock.inputResult = undefined;
   vscodeMock.config = {};
+  fsPromisesProbe.failLstatPath = undefined;
   vscodeMock.executedCommands.length = 0;
   vscodeMock.globalState.clear();
   vscodeMock.outputChannels.length = 0;
@@ -574,6 +590,36 @@ describe('P1 提交面板 提交闭环', () => {
     expect(commitCalls().length).toBe(0);
   });
 
+  it('203 项跨批提交时父目录先提交，成功横幅累计三批', async () => {
+    const entries = [...Array.from({ length: 200 }, (_, i) => 'a/b/file' + i), 'a/b', 'a', 'anchor'].map((path) => ({
+      path, wcStatus: 'added' as const, props: 'none' as const, changelist: null,
+    }));
+    vi.mocked(runStatus).mockResolvedValue({ targetPath: '.', entries, externals: [] });
+    const panel = await openPanelAndWait(wcRoot, 'a/b/file0');
+    panel.sendIntent({ kind: 'submit' }, 'sub-batch');
+    await vi.waitFor(() => expect(panel.posted.some((m) => String(m.html).includes('已提交 203 项'))).toBe(true));
+    const batches = commitCalls().map(([, args]) => args.slice(args.indexOf('--') + 1));
+    expect(batches.map((batch) => batch.length)).toEqual([100, 100, 3]);
+    expect(batches[0].slice(0, 3)).toEqual(['a', 'anchor', 'a/b']);
+  });
+
+  it('203 个隐藏路径不会撑长确认框，完整清单可查', async () => {
+    const entries = Array.from({ length: 203 }, (_, i) => ({
+      path: 'file' + i + '.log', wcStatus: 'modified' as const, props: 'none' as const, changelist: null,
+    }));
+    vi.mocked(runStatus).mockResolvedValue({ targetPath: '.', entries, externals: [] });
+    const panel = await openPanelAndWait(wcRoot, 'file0.log');
+    panel.sendIntent({ kind: 'setFilter', filterId: 'ext', value: 'value:txt' }, 'filter-txt');
+    await vi.waitFor(() => expect(String(panel.posted.filter((m) => m.type === 'render').at(-1)?.html)).not.toContain('data-row-id="file0.log"'));
+    vscodeMock.confirmResult = '查看清单并返回';
+    panel.sendIntent({ kind: 'submit' }, 'sub-large');
+    await vi.waitFor(() => expect(vscodeMock.warning).toHaveLength(1));
+    expect(vscodeMock.warning[0]).toContain('包含 203 项');
+    expect(vscodeMock.warning[0].length).toBeLessThan(300);
+    expect(channelLines().join('\n')).toContain('file202.log');
+    expect(commitCalls()).toHaveLength(0);
+  });
+
   it.each(['hidden', 'missing', 'both'] as const)('提交范围风险 %s 合并为单次确认', async (risk) => {
     const hasMissing = risk !== 'hidden';
     const hasHidden = risk !== 'missing';
@@ -696,6 +742,31 @@ describe('P1 提交面板 提交闭环', () => {
     await vi.waitFor(() => {
       expect(vscodeMock.executedCommands.some(([command]) => command === 'vscode.diff')).toBe(true);
     });
+  });
+
+  it.each([true, false])('面板目录删除按工作副本清单核对，XML 完整=%s', async (complete) => {
+    mkdirSync(join(wcRoot, 'tree'));
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.', externals: [],
+      entries: [{ path: 'tree', wcStatus: 'normal', props: 'modified', changelist: null }],
+    });
+    const panel = await openPanelAndWait(wcRoot, 'data-row-id="tree"');
+    const files = Array.from({ length: 200 }, (_, i) => 'tree/file' + i);
+    const xml = '<info><entry kind="dir" path="tree" revision="1"/>' +
+      files.map((path, i) => `<entry kind="file" path="${path}" revision="${i < 97 ? 1 : 2}"/>`).join('');
+    vi.mocked(runOrThrow).mockResolvedValueOnce({ stdout: xml + (complete ? '</info>' : ''), stderr: '', exitCode: 0 });
+    vscodeMock.quickPickChoice = strings.panel.actDelete;
+    vscodeMock.confirmResult = '查看清单并返回';
+    panel.sendIntent({ kind: 'rowMore', itemId: 'tree' }, 'delete-tree');
+    if (complete) {
+      await vi.waitFor(() => expect(vscodeMock.warning[0]).toContain('200 个文件'));
+      expect(channelLines().join('\n').split('\n').filter((line) => line.startsWith('· ')))
+        .toEqual(files.map((path) => '· ' + path));
+    } else {
+      await vi.waitFor(() => expect(panel.posted.some((m) => String(m.html).includes('已停止删除'))).toBe(true));
+      expect(vscodeMock.warning).toHaveLength(0);
+    }
+    expect(vi.mocked(runOrThrow).mock.calls.map(([, args]) => args)).toEqual([['info', '--xml', '-R', '--', 'tree']]);
   });
 
   it('行内还原：rowMore → 还原 → 范围确认后 svn revert 并刷新', async () => {
@@ -1068,6 +1139,51 @@ describe('P1 提交面板 部分成功与刷新失败', () => {
   });
 });
 
+describe('P1 提交面板 enrichMetas 磁盘枚举口径', () => {
+  it('子项 lstat 失败保留 file 兜底且不阻塞面板', async () => {
+    const childPath = join(wcRoot, 'udir', 'stale-dir');
+    mkdirSync(childPath, { recursive: true });
+    fsPromisesProbe.failLstatPath = childPath;
+    try {
+      vi.mocked(runStatus).mockResolvedValue({
+        targetPath: '.',
+        entries: [
+          { path: 'a.txt', wcStatus: 'modified', props: 'none', changelist: null },
+          { path: 'udir', wcStatus: 'unversioned', props: 'none', changelist: null },
+        ],
+        externals: [],
+      });
+      const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'udir/stale-dir');
+      const html = String([...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('udir/stale-dir'))?.html);
+      expect(html.match(/<div class="row" data-row-id="udir\/stale-dir"/g)).toHaveLength(1);
+      // 只截取子项行：目录子项会有“待添加目录”，lstat 失败退回 file 则没有该徽标。
+      const rowStart = html.indexOf('<div class="row" data-row-id="udir/stale-dir"');
+      const rowEnd = html.indexOf('<div class="row"', rowStart + 1);
+      const childRow = html.slice(rowStart, rowEnd === -1 ? undefined : rowEnd);
+      expect(childRow).not.toContain(strings.panel.badgeDirToAdd);
+    } finally {
+      fsPromisesProbe.failLstatPath = undefined;
+    }
+  });
+
+  it('status 已含未版本控制目录子项时不重复收录', async () => {
+    mkdirSync(join(wcRoot, 'udir'), { recursive: true });
+    writeFileSync(join(wcRoot, 'udir', 'child.txt'), 'x');
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.',
+      entries: [
+        { path: 'a.txt', wcStatus: 'modified', props: 'none', changelist: null },
+        { path: 'udir', wcStatus: 'unversioned', props: 'none', changelist: null },
+        { path: 'udir/child.txt', wcStatus: 'unversioned', props: 'none', changelist: null },
+      ],
+      externals: [],
+    });
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'udir/child.txt');
+    const html = String([...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('udir/child.txt'))?.html);
+    expect(html.match(/<div class="row" data-row-id="udir\/child\.txt"/g)).toHaveLength(1);
+  });
+});
+
 describe('P1 提交面板 枚举上限与结果保留', () => {
   it('未版本控制子项枚举超过防御上限：出现截断提示横幅，超限子项不进面板', async () => {
     mkdirSync(join(wcRoot, 'bigdir'), { recursive: true });
@@ -1082,12 +1198,16 @@ describe('P1 提交面板 枚举上限与结果保留', () => {
       ],
       externals: [],
     });
-    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'f499.txt');
-    const html = String([...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('f499.txt'))?.html);
-    expect(html).toContain('未版本控制子项枚举已达上限 500');
-    // 前 500 个子项进面板（f000–f499），第 501 个被截断。
-    expect(html).toContain('f000.txt');
-    expect(html).not.toContain('f500.txt');
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    // M7 3C-1 单组切片：默认只渲染前 200 条叶子，截断横幅照常。
+    const latest = (): string => String([...panel.posted].reverse().find((m) => m.type === 'render')?.html ?? '');
+    expect(latest()).toContain('未版本控制子项枚举已达上限 500');
+    expect(latest()).not.toContain('f500.txt');
+    // 展开整组后前 500 个子项可见（f000–f499），第 501 个仍被枚举上限截断。
+    panel.sendIntent({ kind: 'showAllGroup', groupId: 'unversioned' }, 'all-big');
+    await vi.waitFor(() => expect(latest()).toContain('f499.txt'));
+    expect(latest()).toContain('f000.txt');
+    expect(latest()).not.toContain('f500.txt');
   });
 
   it('提交成功卡片显示后同目标 reveal 重读：成功卡片保留', async () => {
@@ -1546,5 +1666,289 @@ describe('P1 提交面板 foreign 记录按 kind 分流', () => {
     panel.dispose();
     const record = getOperationRegistry().pendingForWcRoot(wcRoot).find((item) => item.kind === 'vacuum');
     await getOperationRegistry().finish(record?.operationId);
+  });
+});
+
+describe('P1 分组折叠/切片接线与中文错误摘要（M7 3C-2）', () => {
+  const latestHtml = (panel: FakePanel): string =>
+    String([...panel.posted].reverse().find((m) => m.type === 'render')?.html ?? '');
+  // 每行输出 div（role=listitem）与 checkbox 两个 data-row-id：按行容器计数。
+  const leafCount = (html: string): number => (html.match(/class="row" data-row-id="/g) ?? []).length;
+  const flushAsync = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+  it('toggleGroupFold 折叠/展开分组；非法 groupId 不改变状态', async () => {
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    panel.sendIntent({ kind: 'toggleGroupFold', groupId: 'local' }, 'fold-1');
+    await vi.waitFor(() => {
+      expect(latestHtml(panel)).toContain('class="group-toggle" data-intent="toggleGroupFold" data-group-id="local" data-focus="group-fold-local" aria-expanded="false"');
+    });
+    // 折叠组内行省略（本会话仅 local 组）。
+    expect(leafCount(latestHtml(panel))).toBe(0);
+
+    panel.sendIntent({ kind: 'toggleGroupFold', groupId: 'local' }, 'fold-2');
+    await vi.waitFor(() => {
+      const html = latestHtml(panel);
+      expect(html).toContain('aria-expanded="true"');
+      expect(leafCount(html)).toBe(1);
+    });
+
+    const framesBefore = panel.posted.length;
+    panel.sendIntent({ kind: 'toggleGroupFold', groupId: 'evil' }, 'fold-3');
+    await flushAsync();
+    expect(panel.posted.length).toBe(framesBefore);
+  });
+
+  it('单组切片：默认 200 行；showMoreGroup/showAllGroup 分批与全量；toggleGroup 勾选整组不受切片影响', async () => {
+    const entries = Array.from({ length: 450 }, (_, i) => ({
+      path: `f${String(i).padStart(3, '0')}.txt`,
+      wcStatus: 'modified',
+      props: 'none',
+      changelist: null,
+    }));
+    vi.mocked(runStatus).mockResolvedValue({ targetPath: '.', entries, externals: [] });
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'f000.txt');
+    const initial = latestHtml(panel);
+    expect(leafCount(initial)).toBe(200);
+    expect(initial).toContain(format(strings.panel.groupShowMore, { next: '200', remaining: '250' }));
+    expect(initial).toContain(format(strings.panel.groupShowAll, { total: '450' }));
+
+    // 整组勾选作用于全部真实条目（450），与渲染切片 200 无关。
+    panel.sendIntent({ kind: 'toggleGroup', groupId: 'local', selected: true }, 'tg-1');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('将提交 450 项'));
+    expect(latestHtml(panel)).not.toContain('，含隐藏');
+    expect(leafCount(latestHtml(panel))).toBe(200);
+
+    panel.sendIntent({ kind: 'showMoreGroup', groupId: 'local' }, 'more-1');
+    await vi.waitFor(() => expect(leafCount(latestHtml(panel))).toBe(400));
+    expect(latestHtml(panel)).toContain(format(strings.panel.groupShowMore, { next: '50', remaining: '50' }));
+
+    panel.sendIntent({ kind: 'showAllGroup', groupId: 'local' }, 'all-1');
+    await vi.waitFor(() => expect(leafCount(latestHtml(panel))).toBe(450));
+    expect(latestHtml(panel)).not.toContain('class="group-more"');
+  });
+
+  it('深层目录 + 切片：默认 200 行、showAllGroup 全部可见；目录复选框覆盖完整目录（含未渲染项）', async () => {
+    const entries = [
+      ...Array.from({ length: 200 }, (_, i) => ({
+        path: `a/b/c/f${String(i).padStart(3, '0')}.ts`,
+        wcStatus: 'modified',
+        props: 'none',
+        changelist: null,
+      })),
+      { path: 'a/z.txt', wcStatus: 'modified', props: 'none', changelist: null },
+    ];
+    vi.mocked(runStatus).mockResolvedValue({ targetPath: '.', entries, externals: [] });
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'f000.ts');
+    expect(leafCount(latestHtml(panel))).toBe(200);
+    expect(latestHtml(panel)).toContain('剩余 1 项');
+    // 默认全选 201：顶层目录 a 的真实计数 201/201 → checked。
+    expect(latestHtml(panel)).toContain('201 / 201');
+    // 取消未渲染的 a/z.txt（切片外，直接发意图）：目录变半选 200/201。
+    panel.sendIntent({ kind: 'toggleRow', rowId: 'a/z.txt', selected: false }, 'unselect-z');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('200 / 201'));
+    expect(latestHtml(panel)).toMatch(/data-node-id="local\|a"[^>]*data-indeterminate="1"/);
+    // 点击目录复选框全选：操作覆盖完整目录（含未渲染的 z.txt），与展示一致。
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'local|a', selected: true }, 'select-dir');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('将提交 201 项'));
+    expect(latestHtml(panel)).toContain('201 / 201');
+    panel.sendIntent({ kind: 'showAllGroup', groupId: 'local' }, 'all-deep');
+    await vi.waitFor(() => expect(leafCount(latestHtml(panel))).toBe(201));
+  });
+
+  it('目录勾选只作用于本分组：勾选 local 的 src 不选中 unversioned 的 src/private.txt，提交不含 add', async () => {
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.',
+      entries: [
+        { path: 'src/lib/deep/main.ts', wcStatus: 'modified', props: 'none', changelist: null },
+        { path: 'src/private.txt', wcStatus: 'unversioned', props: 'none', changelist: null },
+      ],
+      externals: [],
+    });
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'main.ts');
+    panel.sendIntent({ kind: 'toggleGroupFold', groupId: 'unversioned' }, 'fold-uv');
+    panel.sendIntent({ kind: 'clearSelection' }, 'clear-all');
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'local|src', selected: true }, 'select-local-src');
+    await vi.waitFor(() => {
+      const html = latestHtml(panel);
+      expect(html).toContain('将提交 1 项');
+      // unversioned 组头（折叠仍渲染）计数保持未选。
+      expect(html).toContain('1 项 · 已选 0');
+    });
+    expect(latestHtml(panel)).toMatch(/data-node-id="local\|src"[^>]*checked/);
+
+    panel.sendIntent({ kind: 'syncInput', fieldId: 'message', value: '只提交本地修改', inputRevision: 1 }, 'in-r5a');
+    panel.sendIntent({ kind: 'submit' }, 'sub-r5a');
+    await vi.waitFor(() => expect(commitCalls().length).toBeGreaterThan(0));
+    const allCalls = vi.mocked(runOrThrow).mock.calls.map(([, args]) => args);
+    expect(allCalls.some((args) => args[0] === 'add')).toBe(false);
+    const commitArgs = commitCalls()[0]?.[1] ?? [];
+    expect(commitArgs).toContain('src/lib/deep/main.ts');
+    expect(commitArgs).not.toContain('src/private.txt');
+  });
+
+  it('目录勾选分组隔离（反向）：unversioned 的 src 只选 private.txt，local 的勾选/取消不波及它', async () => {
+    vi.mocked(runStatus).mockResolvedValue({
+      targetPath: '.',
+      entries: [
+        { path: 'src/lib/deep/main.ts', wcStatus: 'modified', props: 'none', changelist: null },
+        { path: 'src/private.txt', wcStatus: 'unversioned', props: 'none', changelist: null },
+      ],
+      externals: [],
+    });
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'main.ts');
+    panel.sendIntent({ kind: 'clearSelection' }, 'clear-all');
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'unversioned|src', selected: true }, 'select-uv-src');
+    await vi.waitFor(() => {
+      const html = latestHtml(panel);
+      expect(html).toContain('将提交 1 项');
+      expect(html).toContain('待添加 1 项');
+    });
+    expect(latestHtml(panel)).not.toMatch(/data-node-id="local\|src"[^>]*checked/);
+
+    // 再勾选 local 的 src：main.ts 加入，private.txt 保持选中（不重复、不丢失）。
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'local|src', selected: true }, 'select-local-src2');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('将提交 2 项'));
+    expect(latestHtml(panel)).toMatch(/data-row-id="src\/private\.txt"[^>]*checked/);
+
+    // 取消 local 的 src：只取消 main.ts，unversioned 组已选项不受影响。
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'local|src', selected: false }, 'unselect-local-src');
+    await vi.waitFor(() => {
+      const html = latestHtml(panel);
+      expect(html).toContain('将提交 1 项');
+      expect(html).toContain('待添加 1 项');
+    });
+    expect(latestHtml(panel)).toMatch(/data-row-id="src\/private\.txt"[^>]*checked/);
+  });
+
+  it('目录勾选非法分组前缀（evil|src）不改变选择', async () => {
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    panel.sendIntent({ kind: 'clearSelection' }, 'clear-all');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('将提交 0 项'));
+    const framesBefore = panel.posted.length;
+    panel.sendIntent({ kind: 'toggleTree', nodeId: 'evil|src', selected: true }, 'evil-tree');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(panel.posted.length).toBe(framesBefore);
+    expect(latestHtml(panel)).toContain('将提交 0 项');
+  });
+
+  it('视图态生命周期：同目标 refresh 保留折叠；切换新目标后重置', async () => {
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    panel.sendIntent({ kind: 'toggleGroupFold', groupId: 'local' }, 'lf-1');
+    await vi.waitFor(() => expect(latestHtml(panel)).toContain('aria-expanded="false"'));
+
+    // 同目标重读（keepDraft）：折叠保留；等重读完成（第二次 status 调用）后再切换。
+    panel.sendIntent({ kind: 'refresh' }, 'refresh-1');
+    // 重读完成后回到 ready（busy=0），折叠视图态在 keepDraft 下保留。
+    await vi.waitFor(() => {
+      expect(vi.mocked(runStatus).mock.calls.length).toBeGreaterThanOrEqual(2);
+      const html = latestHtml(panel);
+      expect(html).toContain('data-busy="0"');
+      expect(html).toContain('aria-expanded="false"');
+    });
+
+    // 切换新目标（initial:true 会话）：折叠与上限重置，组恢复展开。
+    const wcRoot2 = realpathSync(mkdtempSync(join(tmpdir(), 'svn-anywhere-commitflow-2-')));
+    try {
+      mkdirSync(join(wcRoot2, '.svn'), { recursive: true });
+      writeFileSync(join(wcRoot2, '.svn', 'wc.db'), 'fake');
+      writeFileSync(join(wcRoot2, 'b.txt'), 'x');
+      await commandCommit(makeUri(join(wcRoot2, 'b.txt')));
+      await vi.waitFor(() => {
+        const html = latestHtml(panel);
+        expect(html).toContain('b.txt');
+        expect(html).not.toContain('aria-expanded="false"');
+        expect(html).toMatch(/data-intent="toggleGroupFold" data-group-id="local" data-focus="group-fold-local" aria-expanded="true"/);
+      });
+    } finally {
+      rmSync(wcRoot2, { recursive: true, force: true });
+    }
+  });
+
+  it('status 读取失败（E155004）：横幅首行为中文摘要、detail 含「原始错误」行', async () => {
+    vi.mocked(runStatus).mockRejectedValueOnce(
+      new SvnError({
+        message: 'svn: E155004: Working copy locked',
+        stderr: 'svn: E155004: Working copy locked',
+        command: ['status'],
+        code: 'E155004',
+      }),
+    );
+    await commandCommit(makeUri(join(wcRoot, 'a.txt')));
+    const panel = lastPanel();
+    const summary = strings.error.summaries.locked.replace('{code}', 'E155004');
+    await vi.waitFor(() => {
+      const html = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('class="banner error"'));
+      expect(html).toBeDefined();
+    });
+    const html = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('class="banner error"'));
+    const bannerHtml = String(html?.html ?? '');
+    expect(bannerHtml).toContain(`读取状态失败：${summary}`);
+    expect(bannerHtml).toContain('原始错误：svn: E155004: Working copy locked');
+  });
+
+  it('提交失败（E155004）：Toast 首行为中文摘要，横幅为「摘要 + 原始错误」两行', async () => {
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    vi.mocked(runOrThrow).mockRejectedValueOnce(
+      new SvnError({
+        message: 'svn: E155004: Working copy locked',
+        stderr: 'svn: E155004: Working copy locked',
+        command: ['commit'],
+        code: 'E155004',
+      }),
+    );
+    panel.sendIntent({ kind: 'syncInput', fieldId: 'message', value: '会锁定失败', inputRevision: 1 }, 'in-l1');
+    panel.sendIntent({ kind: 'submit' }, 'sub-l1');
+    const summary = strings.error.summaries.locked.replace('{code}', 'E155004');
+    await vi.waitFor(() => {
+      const failed = [...panel.posted].reverse().find(
+        (m) => m.type === 'render' && String(m.html ?? '').includes('原始错误：svn: E155004'),
+      );
+      expect(failed).toBeDefined();
+    });
+    expect(vscodeMock.errorMessages.at(-1)).toBe(summary);
+    const bannerHtml = [...panel.posted].reverse().find(
+      (m) => m.type === 'render' && String(m.html ?? '').includes('原始错误：svn: E155004'),
+    );
+    expect(String(bannerHtml?.html ?? '')).toContain(`${summary}\n原始错误：svn: E155004: Working copy locked`);
+  });
+
+  it('提交失败的多行 stderr：横幅 detail 保留摘要与全部原始链行，Toast 首行为中文摘要', async () => {
+    const panel = await openPanelAndWait(join(wcRoot, 'a.txt'), 'a.txt');
+    const stderrText = 'svn: E170013: Unable to connect to a repository\nsvn: E175013: access to /repo forbidden';
+    vi.mocked(runOrThrow).mockRejectedValueOnce(
+      new SvnError({ message: stderrText, stderr: stderrText, command: ['commit'], code: 'E170013' }),
+    );
+    panel.sendIntent({ kind: 'syncInput', fieldId: 'message', value: '会权限失败', inputRevision: 1 }, 'in-p1');
+    panel.sendIntent({ kind: 'submit' }, 'sub-p1');
+    const summary = strings.error.summaries.permission.replace('{code}', 'E175013');
+    await vi.waitFor(() => {
+      const failed = [...panel.posted].reverse().find(
+        (m) => m.type === 'render' && String(m.html ?? '').includes('原始错误：svn: E170013'),
+      );
+      expect(failed).toBeDefined();
+    });
+    expect(vscodeMock.errorMessages.at(-1)).toBe(summary);
+    const bannerHtml = [...panel.posted].reverse().find(
+      (m) => m.type === 'render' && String(m.html ?? '').includes('原始错误：svn: E170013'),
+    );
+    const html = String(bannerHtml?.html ?? '');
+    // detail 为「摘要 + 完整 message」：E175013 链行保留可见（面板命令不写 stderr）。
+    expect(html).toContain(`${summary}\n原始错误：${stderrText}`);
+    expect(html).toContain('svn: E175013: access to /repo forbidden');
+  });
+
+  it('普通 Error（未分类）：横幅与 Toast 维持原文，不出现中文摘要模板', async () => {
+    vi.mocked(runStatus).mockRejectedValueOnce(new Error('普通失败'));
+    await commandCommit(makeUri(join(wcRoot, 'a.txt')));
+    const panel = lastPanel();
+    await vi.waitFor(() => {
+      const html = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('class="banner error"'));
+      expect(html).toBeDefined();
+    });
+    const bannerHtml = [...panel.posted].reverse().find((m) => m.type === 'render' && String(m.html ?? '').includes('class="banner error"'));
+    const html = String(bannerHtml?.html ?? '');
+    expect(html).toContain('读取状态失败：普通失败');
+    expect(html).not.toContain('原始错误：');
+    expect(html).not.toContain('（E');
   });
 });

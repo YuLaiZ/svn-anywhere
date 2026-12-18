@@ -34,6 +34,11 @@ export const CHANGELIST_VALUE_PREFIX = 'name:';
 export const STATUS_PROPS = 'props';
 /** 未版本控制目录递归枚举的防御上限（超出部分不进面板，避免巨型目录卡死）。 */
 export const UNVERSIONED_ENUM_LIMIT = 500;
+/**
+ * 单组展开默认上限（M7 3C-1）：大列表先渲染前 200 条叶子，组尾提供
+ * 「再显示/显示全部」；只影响渲染，不改变选择与提交范围。
+ */
+export const GROUP_PAGE_SIZE = 200;
 
 export interface CommitEntryMeta {
   /** 相对副本根的原始路径（含首尾空格），同时是条目 ID 与提交目标身份。 */
@@ -96,6 +101,10 @@ export interface CommitSessionState {
    * 残留到下一个目标的渲染帧。
    */
   notice?: string | null;
+  /** 视图态：已折叠的分组；仅影响渲染，不改变选择与提交范围。 */
+  collapsedGroups?: Set<CommitGroup>;
+  /** 视图态：各组展开上限（缺省 GROUP_PAGE_SIZE）；仅影响渲染。 */
+  groupLimits?: Partial<Record<CommitGroup, number>>;
 }
 
 /* ------------------------- 分组与默认选择规则 ------------------------- */
@@ -244,6 +253,49 @@ interface PathNode {
   leaves: CommitEntryMeta[];
 }
 
+/** 导航目录的真实计数（按完整过滤结果计算，不受折叠/切片影响）。 */
+export interface NavPathCount {
+  total: number;
+  eligible: number;
+  selected: number;
+}
+
+/**
+ * 按完整过滤结果统计每个导航目录路径的真实计数：对每条 meta 取其全部
+ * 祖先导航路径（目录条目含自身；根条目 '.' 跳过），逐级累加 total；
+ * 可勾选（isSelectableEntry）累加 eligible；可勾选且已勾选累加 selected。
+ */
+export function navPathCounts(
+  metas: CommitEntryMeta[],
+  selectedPaths: Set<string>,
+): Map<string, NavPathCount> {
+  const counts = new Map<string, NavPathCount>();
+  const bump = (path: string, meta: CommitEntryMeta): void => {
+    const entry = counts.get(path) ?? { total: 0, eligible: 0, selected: 0 };
+    entry.total += 1;
+    if (isSelectableEntry(meta)) {
+      entry.eligible += 1;
+      if (selectedPaths.has(meta.path)) {
+        entry.selected += 1;
+      }
+    }
+    counts.set(path, entry);
+  };
+  for (const meta of metas) {
+    if (meta.path === '.') {
+      continue;
+    }
+    const parts = meta.path.split('/');
+    const parents = meta.kind === 'dir' ? parts : parts.slice(0, -1);
+    let path = '';
+    for (const name of parents) {
+      path = path ? `${path}/${name}` : name;
+      bump(path, meta);
+    }
+  }
+  return counts;
+}
+
 /**
  * 构建一个分组的嵌套行树：导航目录节点（nav 标记）+ 条目行。
  * 目录条目行挂在自身路径的导航节点下（原型口径）；根条目（'.'）直接置顶。
@@ -252,6 +304,7 @@ export function buildGroupRows(
   groupId: CommitGroup,
   metas: CommitEntryMeta[],
   selectedPaths: Set<string>,
+  navCounts?: Map<string, NavPathCount>,
 ): RowSpec[] {
   const root: PathNode = { name: '', path: '', children: new Map(), leaves: [] };
   const rootLeaves: CommitEntryMeta[] = [];
@@ -278,16 +331,17 @@ export function buildGroupRows(
   const toRows = (node: PathNode): RowSpec[] => {
     const rows: RowSpec[] = [];
     for (const child of node.children.values()) {
-      const hasContent =
-        child.leaves.length > 0 || [...child.children.values()].some((descendant) => descendant.leaves.length > 0);
-      if (!hasContent) {
+      // 先递归再判定：任一后代有叶子即保留导航节点（深层文件在切片建树
+      // 后仍能沿祖先链展示；旧的两层判定会剪掉仅含 ≥3 层深文件的目录）。
+      const children = toRows(child);
+      if (child.leaves.length === 0 && children.length === 0) {
         continue;
       }
       rows.push({
         id: `${groupId}|${child.path}`,
         group: groupId,
-        nav: { path: child.path },
-        children: toRows(child),
+        nav: { path: child.path, ...(navCounts?.get(child.path) ?? {}) },
+        children,
         cells: {},
       });
     }
@@ -391,6 +445,14 @@ function entryRow(meta: CommitEntryMeta, groupId: CommitGroup, selectedPaths: Se
 
 const GROUP_ORDER: CommitGroup[] = ['local', 'unversioned', 'conflict', 'remote'];
 
+/**
+ * 意图载荷的分组 ID 合法性守卫：控制器与模型共用 GROUP_ORDER 这一份
+ * 分组清单，不维护第二份列表。
+ */
+export function isCommitGroup(value: string): value is CommitGroup {
+  return (GROUP_ORDER as readonly string[]).includes(value);
+}
+
 export function buildFilterSpecs(session: CommitSessionState): FilterSpec[] {
   const statuses = new Set(session.metas.map((meta) => statusFilterValue(meta)));
   const exts = new Set(session.metas.map((meta) => extFilterValue(meta.path, meta.kind)));
@@ -448,11 +510,34 @@ export function buildPanelState(session: CommitSessionState): PanelState {
   const visible = visibleMetas(session);
   const hiddenSelected = selectedMetas.filter((meta) => !visible.some((v) => v.path === meta.path)).length;
 
+  // M7 3C-1 数据流固定为：全量过滤 → 组内真实计数 → 按折叠态/展开上限
+  // 切片 → 建树前按叶子条目切片。折叠与切片只影响渲染，selection/hidden
+  // 仍按筛选口径统计（与切片无关）。
   const groups = GROUP_ORDER.map((groupId) => {
     const groupMetas = session.metas.filter((meta) => meta.group === groupId);
     const label = groupLabel(groupId);
-    const rows = buildGroupRows(groupId, groupMetas, session.selectedPaths);
-    return { groupId, label, rows, groupMetas };
+    const groupVisible = visible.filter((meta) => meta.group === groupId);
+    const groupEligible = groupVisible.filter((meta) => isSelectableEntry(meta));
+    const collapsed = session.collapsedGroups?.has(groupId) ?? false;
+    const limit = session.groupLimits?.[groupId] ?? GROUP_PAGE_SIZE;
+    const sliced = collapsed ? [] : groupVisible.slice(0, limit);
+    // 导航目录计数按完整过滤结果计算：切片只影响渲染行，目录复选框的
+    // 展示计数必须与控制器 toggleTree 的完整目录操作范围一致。
+    const rows = buildGroupRows(groupId, sliced, session.selectedPaths, navPathCounts(groupVisible, session.selectedPaths));
+    const remaining = groupVisible.length - sliced.length;
+    return {
+      groupId,
+      label,
+      rows,
+      groupMetas,
+      totalCount: groupVisible.length,
+      eligibleCount: groupEligible.length,
+      selectedCount: groupEligible.filter((meta) => session.selectedPaths.has(meta.path)).length,
+      collapsed,
+      more: !collapsed && remaining > 0
+        ? { remaining, nextSize: Math.min(GROUP_PAGE_SIZE, remaining) }
+        : undefined,
+    };
   }).filter((group) => group.groupMetas.length > 0);
 
   const rows: RowSpec[] = groups.flatMap((group) => group.rows);
@@ -465,7 +550,16 @@ export function buildPanelState(session: CommitSessionState): PanelState {
       { key: 'status', label: strings.panel.filterStatus },
       { key: 'path', label: 'path' },
     ],
-    groups: groups.map((group) => ({ id: group.groupId, label: group.label })),
+    entryCount: session.metas.length,
+    groups: groups.map((group) => ({
+      id: group.groupId,
+      label: group.label,
+      totalCount: group.totalCount,
+      eligibleCount: group.eligibleCount,
+      selectedCount: group.selectedCount,
+      collapsed: group.collapsed,
+      more: group.more,
+    })),
     rows,
     viewMode: session.viewMode,
     filters: buildFilterSpecs(session),

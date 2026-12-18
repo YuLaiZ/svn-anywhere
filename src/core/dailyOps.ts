@@ -5,6 +5,7 @@
  * 约定（workspace.ts escapePeg）：所有传给 svn 的文件系统路径参数都在
  * 这里统一转义（`--` 防选项注入 + peg `@` 保护），调用方不再自行拼接。
  */
+import { parseInfoXml } from './conflict';
 import { run, runOrThrow, type RunOptions } from './svnCli';
 import { escapePeg } from './workspace';
 import type { StatusEntry } from './status';
@@ -41,10 +42,13 @@ export function buildMoveArgs(src: string, dst: string): string[] {
   return ['move', '--', escapePeg(src), escapePeg(dst)];
 }
 
+export function buildSubtreeInfoArgs(dirRelPath: string): string[] {
+  return ['info', '--xml', '-R', '--', escapePeg(dirRelPath)];
+}
+
 /**
- * 删除目录的影响子树清单：`svn list -R` 列版本控制条目，只保留文件行
- * （目录行以 `/` 结尾，由父目录删除天然覆盖）。枚举失败时返回空清单，
- * 由调用方决定确认框是否继续。
+ * svn list 按目录的 BASE 修订列仓库内容，混合修订时会漏掉较新的子项。
+ * 递归 info 读取工作副本中的逐节点记录，不跟随外部副本。
  */
 export async function listVersionedSubtree(
   svnPath: string,
@@ -52,19 +56,21 @@ export async function listVersionedSubtree(
   dirRelPath: string,
   options: RunOptions = {},
 ): Promise<string[]> {
-  const args = ['list', '-R', '--', escapePeg(dirRelPath)];
-  try {
-    const result = await runOrThrow(svnPath, args, { ...options, cwd: wcRoot, timeoutMs: 10_000 });
-    return result.stdout
-      .split('\n')
-      // 按行协议解析：只剥离行尾 CR（Windows 换行），保留名称首尾空格
-      // 原值——svn list 对含首尾空格的文件名原样输出且不包裹引号，
-      // trim 会让删除确认框展示与真实文件名不一致的路径。
-      .map((line) => line.replace(/\r$/, ''))
-      .filter((line) => line.length > 0 && !line.endsWith('/'));
-  } catch {
-    return [];
+  const result = await runOrThrow(svnPath, buildSubtreeInfoArgs(dirRelPath), {
+    ...options, cwd: wcRoot, timeoutMs: options.timeoutMs ?? 10_000,
+  });
+  const entries = parseInfoXml(result.stdout);
+  const root = entries[0];
+  // 无法核实范围时停止删除，不能把读取失败当成空目录。
+  if (!result.stdout.trimEnd().endsWith('</info>') || root?.kind !== 'dir' || !root.path ||
+      entries.some((entry) => !entry.path || (entry.kind !== 'file' && entry.kind !== 'dir'))) {
+    throw new Error('无法完整读取工作副本的目录清单，已停止删除。');
   }
+  const prefix = root.path === '.' ? '' : root.path + '/';
+  return entries.filter((entry) => entry.kind === 'file').map((entry) => {
+    if (!entry.path?.startsWith(prefix)) throw new Error('工作副本清单路径与删除目标不一致，已停止删除。');
+    return entry.path.slice(prefix.length);
+  });
 }
 
 /**

@@ -17,7 +17,9 @@
  * - 父目录的 last-changed revision 随子节点创建/删除各递增一次。
  */
 import { createHash } from 'node:crypto';
-import { accessSync, constants, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { access, lstat, readdir } from 'node:fs/promises';
+import { constants, lstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { setImmediate as scheduleImmediate } from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
@@ -79,7 +81,14 @@ export interface ImportEnumeration {
   blockers: ImportBlockReason[];
 }
 
+/**
+ * 枚举在处理固定条目数后让出事件循环的阈值（降低大目录对宿主 UI 的阻塞）。
+ */
+const IMPORT_ENUM_YIELD_INTERVAL = 200;
+
 export interface EnumerateOptions {
+  /** 取消信号：已中止时抛出与 svn 子进程一致的 CANCELLED SvnError。 */
+  signal?: AbortSignal;
   /** global-ignores 模式列表（通常来自 svnConfig.readSvnConfigGlobalIgnores）。 */
   ignorePatterns?: readonly string[];
 }
@@ -93,6 +102,17 @@ function hasControlChar(name: string): boolean {
     }
   }
   return false;
+}
+
+function throwIfCancelled(sourceDir: string, signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw new SvnError({
+      message: 'SVN 操作已取消',
+      command: ['import-enum', sourceDir],
+      cwd: sourceDir,
+      code: 'CANCELLED',
+    });
+  }
 }
 
 function classifyKind(stats: { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }): ImportEntryKind {
@@ -128,11 +148,16 @@ function classifyKind(stats: { isFile(): boolean; isDirectory(): boolean; isSymb
  * 建立，由宿主呈现为预览失败）；源预检（是否已在工作副本内等 svn 侧
  * 形态）见 precheckImportSource，枚举器只负责标注。
  */
-export function enumerateImportSource(sourceDir: string, options: EnumerateOptions = {}): ImportEnumeration {
+export async function enumerateImportSource(
+  sourceDir: string,
+  options: EnumerateOptions = {},
+): Promise<ImportEnumeration> {
+  const { signal } = options;
+  throwIfCancelled(sourceDir, signal);
   const patterns = options.ignorePatterns ?? [];
   let rootStats;
   try {
-    rootStats = lstatSync(sourceDir);
+    rootStats = await lstat(sourceDir);
   } catch (err) {
     throw new Error(`无法读取源目录 ${sourceDir}：${(err as Error).message}`);
   }
@@ -145,16 +170,17 @@ export function enumerateImportSource(sourceDir: string, options: EnumerateOptio
   // lstat 失败条目的相对路径（kind 以 special 占位）：specialItemCount 的
   // 语义是 FIFO/socket/设备节点数，「无法分类」不计入（§4.1 防混用）。
   const unclassifiablePaths = new Set<string>();
+  let entriesSinceYield = 0;
 
   /**
    * 递归枚举一层目录。dirEntry 是当前目录自身的条目（顶层为 undefined）：
    * readdir 失败时非 ignored 目录标注 unreadable 并停止深入（阻止导入），
    * 顶层不可读则连「范围」都无法建立、抛错由宿主呈现预览失败。
    */
-  function walk(absDir: string, relDir: string, parentIgnored: boolean, dirEntry: ImportSourceEntry | undefined): void {
+  async function walk(absDir: string, relDir: string, parentIgnored: boolean, dirEntry: ImportSourceEntry | undefined): Promise<void> {
     let names: string[];
     try {
-      names = readdirSync(absDir);
+      names = await readdir(absDir);
     } catch (err) {
       if (dirEntry === undefined) {
         throw new Error(`源目录不可读：${absDir}（${(err as Error).message}）`);
@@ -173,7 +199,7 @@ export function enumerateImportSource(sourceDir: string, options: EnumerateOptio
       let mtimeMs = 0;
       let lstatFailed = false;
       try {
-        const stats = lstatSync(absPath);
+        const stats = await lstat(absPath);
         kind = classifyKind(stats);
         size = stats.size;
         mtimeMs = stats.mtimeMs;
@@ -203,23 +229,29 @@ export function enumerateImportSource(sourceDir: string, options: EnumerateOptio
           entry.unsupported = true;
         } else if (kind === 'file') {
           try {
-            accessSync(absPath, constants.R_OK);
+            await access(absPath, constants.R_OK);
           } catch {
             entry.unreadable = true;
           }
         }
       }
       entries.push(entry);
+      entriesSinceYield += 1;
+      if (entriesSinceYield >= IMPORT_ENUM_YIELD_INTERVAL) {
+        throwIfCancelled(sourceDir, signal);
+        entriesSinceYield = 0;
+        await scheduleImmediate();
+      }
       if (kind === 'dir' && !entry.nested) {
         if (!ignored) {
           dirs.push(rel);
         }
-        walk(absPath, rel, ignored, entry);
+        await walk(absPath, rel, ignored, entry);
       }
     }
   }
 
-  walk(sourceDir, '', false, undefined);
+  await walk(sourceDir, '', false, undefined);
 
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   dirs.sort();

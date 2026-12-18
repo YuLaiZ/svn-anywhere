@@ -552,6 +552,18 @@ describe('占用态放行按面板查表（基线集合改造前后不变）', (
     h.handle.dispose();
   });
 
+  it('M7 3C 分组折叠/切片意图：busy 与 writeLocked 帧被基线放行表拒绝（不进入控制器）', async () => {
+    const h = makePanel();
+    for (const patch of [{ busy: true, writeLocked: false }, { busy: false, writeLocked: true }]) {
+      h.patch(patch);
+      for (const kind of ['toggleGroupFold', 'showMoreGroup', 'showAllGroup']) {
+        await h.receive({ kind, groupId: 'local' });
+      }
+    }
+    expect(h.intents).toHaveLength(0);
+    h.handle.dispose();
+  });
+
   it('P3 表 busy：cancelTask 仅运行段放行（connecting 拒绝），syncInput 拒绝', async () => {
     let phase: 'connecting' | 'running' | 'canceling' = 'running';
     const h = makePanel({

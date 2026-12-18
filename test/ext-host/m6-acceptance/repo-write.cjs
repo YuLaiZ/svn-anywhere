@@ -546,32 +546,38 @@ module.exports = async function (ctx) {
         }
       }
 
-      /* ---- HTTPv2：每次提交都补录一次凭据，补录后成功 ---- */
+      /* ---- HTTPv2：首次远端访问补录一次；同会话后续提交命中会话缓存 ---- */
       autoFill = installAutoFill(accounts.rw.user, accounts.rw.pass);
       try {
         const headBefore = remoteHead(urls.restricted);
+        // 阶段 1 会话缓存可能保留前序领域的同源凭据；显式清空后核对首次补录。
+        await ctx.clearSessionCredentials();
         await openRemote(urls.restricted, 'HTTPv2');
+        ctx.check(
+          autoFill.counter.username === 1 && autoFill.counter.password === 1,
+          `HTTPv2 首次打开远端仓库应恰好弹出一次凭据补录（实际用户名框 ${autoFill.counter.username} 次、密码框 ${autoFill.counter.password} 次）`,
+        );
         const httpMessage = 'HTTP 创建\n第二行说明';
         const created = await createOverHttp(urls.restricted, 'HTTPv2 创建分支', 'acc-http', 'branches', httpMessage);
         ctx.check(created.revision === headBefore + 1, `HTTPv2 创建分支应产生一个修订：r${headBefore} → r${created.revision}`);
         ctx.check(created.toasts.includes(`已创建：^/branches/acc-http（r${created.revision}）`), `HTTPv2 创建成功的提示不符：${created.toasts.join('；')}`);
-        ctx.check(autoFill.counter.username > created.promptsAtConfirm && autoFill.counter.password > created.promptsAtConfirm, `HTTPv2 提交时没有弹出凭据补录（确认时用户名框 ${created.promptsAtConfirm} 次，之后 ${autoFill.counter.username} 次）`);
+        ctx.check(autoFill.counter.username === created.promptsAtConfirm && autoFill.counter.password === created.promptsAtConfirm, `HTTPv2 提交不应再弹出凭据补录，首次打开写入的会话缓存应直接命中（确认时用户名框 ${created.promptsAtConfirm} 次，之后 ${autoFill.counter.username} 次）`);
         const httpPaths = remoteLog(urls.restricted, created.revision);
         const httpBranch = httpPaths.find((item) => item.path === '/branches/acc-http');
         ctx.check(httpBranch !== undefined && httpBranch.action === 'A' && httpBranch.copyFromPath === '/trunk' && httpBranch.copyFromRev === String(created.sourceRevision), `HTTPv2 修订 r${created.revision} 的路径或复制来源不符：${JSON.stringify(httpPaths)}`);
         const httpMsgXml = ctx.svn(withAuth(['log', '--xml', '-r', String(created.revision), '--', urls.restricted])).stdout;
         ctx.check(httpMsgXml.includes('HTTP 创建\n第二行说明'), 'HTTPv2 的多行提交说明与输入不一致');
         ctx.check((await records()).length === 0, `HTTPv2 创建后操作记录有残留：${JSON.stringify(await records())}`);
-        ctx.step('HTTPv2 上创建分支：提交时弹出凭据补录，补录后成功，日志的路径、复制来源与多行说明一致', `r${created.revision}；补录 ${autoFill.counter.username} 次`);
+        ctx.step('HTTPv2 上创建分支：首次打开已补录，提交命中会话缓存后成功，日志的路径、复制来源与多行说明一致', `r${created.revision}；打开补录 ${autoFill.counter.username} 次`);
 
         const deleted = await deleteOverHttp('HTTPv2 删除分支', '^/branches/acc-http');
         const deleteRevision = remoteHead(urls.restricted);
         ctx.check(deleteRevision === created.revision + 1, `HTTPv2 删除分支应产生一个修订：r${created.revision} → r${deleteRevision}`);
         ctx.check(deleted.toasts.includes(`已删除：^/branches/acc-http（r${deleteRevision}）`), `HTTPv2 删除成功的提示不符：${deleted.toasts.join('；')}`);
-        ctx.check(autoFill.counter.username > deleted.promptsAtConfirm, 'HTTPv2 删除提交时没有再次弹出凭据补录（每次提交都要补录）');
+        ctx.check(autoFill.counter.username === deleted.promptsAtConfirm && autoFill.counter.password === deleted.promptsAtConfirm, 'HTTPv2 删除提交不应再次弹出凭据补录，同会话同作用域应命中会话缓存');
         ctx.check(remoteLog(urls.restricted, deleteRevision).length === 1 && remoteLog(urls.restricted, deleteRevision)[0].action === 'D', `HTTPv2 修订 r${deleteRevision} 应只含一条删除：${JSON.stringify(remoteLog(urls.restricted, deleteRevision))}`);
         ctx.check((await records()).length === 0, `HTTPv2 删除后操作记录有残留：${JSON.stringify(await records())}`);
-        ctx.step('HTTPv2 上删除分支：同样补录一次后成功，修订只含该路径的删除', `r${deleteRevision}；补录累计 ${autoFill.counter.username} 次`);
+        ctx.step('HTTPv2 上删除分支：命中会话缓存后成功，修订只含该路径的删除', `r${deleteRevision}；打开补录 ${autoFill.counter.username} 次`);
       } finally {
         autoFill.restore();
       }
@@ -589,6 +595,8 @@ module.exports = async function (ctx) {
         // 确认之后把补录改成「在密码框取消」。
         autoFill.restore();
         cancelFill = installAutoFill(accounts.rw.user, undefined);
+        // 取消场景必须从无会话缓存开始，否则预注入凭据会直接成功而不再弹窗。
+        await ctx.clearSessionCredentials();
         const toastFrom = toastCount();
         await send({ kind: 'confirmBrowserCreate' });
         await ctx.until(() => state().busy === false && toastsSince(toastFrom).length > 0, '补录取消后创建没有收尾', 40000);

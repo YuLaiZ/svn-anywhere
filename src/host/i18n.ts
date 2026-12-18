@@ -1,6 +1,26 @@
 /**
  * 所有可见中文文案集中在此。M7 若加英文，只替换这个模块。
  */
+import type { SvnErrorCategory } from '../core/errors';
+
+/**
+ * 常见 SVN 错误的中文摘要（M7 阶段 3）：键与 core/errors 的
+ * SvnErrorCategory 一一对应，语义分类在 core，文案归宿主。
+ * `{code}` 缺省时由 errorGuide 去掉空括号。
+ */
+const errorSummaries: Record<SvnErrorCategory, string> = {
+  locked: '工作副本存在残留锁，上一操作可能中断（{code}）',
+  outOfDate: '本地工作副本已过期，远端存在更新修订（{code}），提交或合并前可先更新',
+  permission: '仓库权限不足，当前账号无权执行该操作（{code}）',
+  auth: '认证失败，用户名或密码无效（{code}）',
+  certificate: '服务器 HTTPS 证书校验未通过（{code}），可先在终端确认信任该证书',
+  timeout: '连接或操作超时，请检查网络或调大 svnAnywhere.timeoutMs（{code}）',
+  network: '无法连接到 SVN 服务器，请检查仓库地址、网络或 VPN（{code}）',
+  notWorkingCopy: '所选路径不在 SVN 工作副本内（{code}）',
+  notVersioned: '目标路径尚未纳入版本控制或不存在（{code}）',
+  conflict: '存在未解决的冲突，需先解决后再继续（{code}）',
+  svnmuccMissing: '未找到 svnmucc（{code}），远端分支/标签创建与删除依赖它（随 svn 一同安装）',
+};
 
 export const strings = {
   output: {
@@ -481,6 +501,11 @@ export const strings = {
     groupSelectLabel: '选择当前可见的{label}',
     groupCountSelected: '{count} 项 · 已选 {selected}',
     groupCountViewOnly: '{count} 项 · 仅供查看',
+    /** 组折叠按钮（M7 3C-1）：独立于组头复选框的展开/折叠控件。 */
+    groupFoldLabel: '展开或折叠分组 {label}',
+    /** 组尾切片：分批「再显示」与一次展开整组。 */
+    groupShowMore: '再显示 {next} 项（剩余 {remaining} 项）',
+    groupShowAll: '显示该组全部（共 {total} 项）',
     treeSelectLabel: '选择筛选后目录 {path} 的变更',
     treeFoldLabel: '展开或折叠目录 {path}',
     emptyTitle: '无本地变更',
@@ -639,6 +664,7 @@ export const strings = {
       unknownIntent: '未知意图动作：{kind}',
       versionMismatch: '协议版本不兼容：期望 {expected}，收到 {actual}',
       stringField: '{label} 必须是字符串',
+      emptyField: '{label} 不能为空字符串',
       numberField: '{label} 必须是有限数字',
       booleanField: '{label}.selected 必须是布尔值',
       viewMode: '视图模式必须是 tree 或 list，收到 {view}',
@@ -1045,6 +1071,13 @@ export const strings = {
     failed: '命令失败：{message}',
     withShowOutput: '{message}',
     buttonShowOutput: '显示输出',
+    summaries: errorSummaries,
+    /** 弹窗第二行：保留原始错误首行，方便检索真实排查依据。 */
+    originalLine: '原始错误：{message}',
+    buttonCleanup: '执行清理',
+    buttonScanConflicts: '扫描冲突',
+    buttonClearCredentials: '清除本次会话凭据',
+    buttonTestCredentials: '测试凭据',
   },
   auth: {
     usernamePrompt: 'SVN 认证失败，请输入用户名',

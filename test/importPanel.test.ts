@@ -39,6 +39,7 @@ import {
 } from '../src/core/operations';
 import { authScopeOfUrl, runOrThrow, type RunOptions, type RunResult } from '../src/core/svnCli';
 import { readSvnConfigGlobalIgnores } from '../src/core/svnConfig';
+import { enumerateImportSource } from '../src/core/importDir';
 import { resetResultEpochs, getResultEpoch, bumpResultEpoch } from '../src/host/resultEpoch';
 import { readSessionResult, resetSessionResults, writeSessionResult } from '../src/host/sessionResults';
 import { getActiveTask, resetTaskRegistry } from '../src/host/taskRegistry';
@@ -133,6 +134,15 @@ vi.mock('../src/core/svnCli', async (importOriginal) => {
 vi.mock('../src/core/svnConfig', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/svnConfig')>();
   return { ...actual, readSvnConfigGlobalIgnores: vi.fn() };
+});
+
+const actualImportDirRef = vi.hoisted(() => ({
+  current: null as null | ((...args: Parameters<typeof import('../src/core/importDir').enumerateImportSource>) => Promise<ReturnType<typeof import('../src/core/importDir').enumerateImportSource> extends Promise<infer T> ? T : never>),
+}));
+vi.mock('../src/core/importDir', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/importDir')>();
+  actualImportDirRef.current = actual.enumerateImportSource;
+  return { ...actual, enumerateImportSource: vi.fn(actual.enumerateImportSource) };
 });
 
 interface FakePanel {
@@ -313,6 +323,38 @@ function lastHtml(panel: FakePanel): string {
   return frames.at(-1) ?? '';
 }
 
+/**
+ * 等待导入预览不再处于连接检查或“正在生成范围预览…”占位；
+ * 真实异步枚举在全量负载下会使固定 sleep 不稳定。
+ */
+async function awaitPreviewReady(panel: FakePanel, timeoutMs = 2000): Promise<void> {
+  const pendingText = strings.checkoutPanel.checkedDisabledPreviewPending;
+  const checkingText = strings.checkoutPanel.badgeConnTesting;
+  const deadline = Date.now() + timeoutMs;
+  let html = lastHtml(panel);
+  while (Date.now() < deadline) {
+    if (!html.includes(checkingText) && !html.includes(pendingText)) {
+      return;
+    }
+    await sleep(5);
+    html = lastHtml(panel);
+  }
+  throw new Error(`范围预览未在 ${timeoutMs}ms 内装载\nlast=${html.slice(0, 600)}`);
+}
+
+/** 以渲染帧内容为准的有界等待（预览刷新期间旧快照仍可展示、无占位帧）。 */
+async function awaitHtmlContains(panel: FakePanel, expected: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let html = lastHtml(panel);
+  while (!html.includes(expected)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`等待渲染内容超时：${expected}\nlast=${html.slice(0, 600)}`);
+    }
+    await sleep(5);
+    html = lastHtml(panel);
+  }
+}
+
 function toastMessages(panel: FakePanel): string[] {
   return panel.posted
     .filter((message) => message.type === 'toast')
@@ -337,7 +379,7 @@ async function fillToReview(panel: FakePanel, sourceDir: string, url = TARGET_UR
   send(panel, { kind: 'syncInput', fieldId: 'url', value: url, inputRevision: 1 });
   await sleep(0);
   send(panel, { kind: 'importNext' });
-  await sleep(30);
+  await awaitPreviewReady(panel);
   expect(lastHtml(panel)).toContain(strings.checkoutPanel.stepReview);
   expect(lastHtml(panel)).toContain(strings.checkoutPanel.reviewCheckedLabel);
 }
@@ -346,6 +388,27 @@ async function fillToReview(panel: FakePanel, sourceDir: string, url = TARGET_UR
 async function checkScope(panel: FakePanel): Promise<void> {
   send(panel, { kind: 'syncInput', fieldId: 'checked', value: 'true', inputRevision: 2 });
   await sleep(0);
+}
+
+/** 让下一次真实枚举挂起，用于复现异步预览/开始比对窗口。 */
+function gateNextEnumeration(): { release: () => void } {
+  let releaseEnumeration: (() => void) | undefined;
+  vi.mocked(enumerateImportSource).mockImplementationOnce(
+    (...args: Parameters<typeof enumerateImportSource>) => {
+      const enumeration = actualImportDirRef.current!(...args);
+      return new Promise((resolve) => {
+        releaseEnumeration = () => resolve(enumeration);
+      });
+    },
+  );
+  return {
+    release: () => {
+      if (!releaseEnumeration) {
+        throw new Error('挂起的枚举尚未发起');
+      }
+      releaseEnumeration();
+    },
+  };
 }
 
 /** 填写说明并勾选（startImport 前的统一准备——有说明可跳过空说明二次确认）。 */
@@ -413,6 +476,9 @@ beforeEach(async () => {
     globalState: memento,
   });
   vi.mocked(readSvnConfigGlobalIgnores).mockReturnValue([]);
+  vi.mocked(enumerateImportSource).mockImplementation(
+    async (...args: Parameters<typeof enumerateImportSource>) => actualImportDirRef.current!(...args),
+  );
   labRoot = realpathSync(mkdtempSync(join(tmpdir(), 'import-panel-')));
   mockConnOk();
 });
@@ -581,7 +647,7 @@ describe('P3 导入面板 flow', () => {
     send(panel, { kind: 'syncInput', fieldId: 'url', value: TARGET_URL, inputRevision: 1 });
     await sleep(0);
     send(panel, { kind: 'importNext' });
-    await sleep(30);
+    await awaitHtmlContains(panel, strings.checkoutPanel.importPreviewIgnoreFailedNotice);
     let html = lastHtml(panel);
     expect(html).toContain(strings.checkoutPanel.importPreviewIgnoreFailedNotice);
     // 勾选被拒（setChecked 守卫同源）。
@@ -593,8 +659,11 @@ describe('P3 导入面板 flow', () => {
 
     // 修复配置后重新预览：预览装载、勾选可用。
     vi.mocked(readSvnConfigGlobalIgnores).mockReturnValue([]);
+  vi.mocked(enumerateImportSource).mockImplementation(
+    async (...args: Parameters<typeof enumerateImportSource>) => actualImportDirRef.current!(...args),
+  );
     send(panel, { kind: 'refreshImportPreview' });
-    await sleep(20);
+    await awaitHtmlContains(panel, strings.checkoutPanel.previewStateWillImport);
     html = lastHtml(panel);
     expect(html).toContain(strings.checkoutPanel.previewStateWillImport);
     await checkScope(panel);
@@ -654,7 +723,6 @@ describe('P3 导入面板 flow', () => {
     expect(html).not.toContain('f00.txt');
   });
 
-  /* --------------------------- 开始：三次比对与出口 --------------------------- */
 
   it('点开始时源快照比对失败（第二次）：scopeChanged 清勾选、不发起、无任务对象', async () => {
     const src = makeSourceDir('scope-second');
@@ -699,7 +767,7 @@ describe('P3 导入面板 flow', () => {
     expect(draft?.url).toBe(TARGET_URL);
     // 重新预览 → 装载新快照（含 late.txt）→ 可再勾选。
     send(panel, { kind: 'refreshImportPreview' });
-    await sleep(20);
+    await awaitHtmlContains(panel, 'late.txt');
     expect(lastHtml(panel)).toContain('late.txt');
     await checkScope(panel);
     expect(lastHtml(panel).match(/data-field-id="checked"[^>]*/)?.[0]).not.toContain('disabled=true');
@@ -1652,5 +1720,155 @@ describe('P3 导入面板 flow', () => {
     await sleep(20);
     expect(vscodeMock.executedCommands.some(([command, arg]) => command === 'revealFileInOS' && (arg as { path: string }).path === src)).toBe(true);
     expect(globalStateMap.get('svnAnywhere.checkoutUrlHistory')).toEqual([]);
+  });
+});
+
+describe('P3 导入面板异步流程代次守卫', () => {
+  it('第二次枚举在途时返回：迟到结果静默丢弃，不回拉 review、不弹确认、不建任务', async () => {
+    const src = makeSourceDir('start-back');
+    const panel = await openImportPanel(src);
+    await fillToReview(panel, src);
+    await armStart(panel);
+    const pending = gateNextEnumeration();
+    send(panel, { kind: 'startImport' });
+    await vi.waitFor(() => {
+      expect(vi.mocked(enumerateImportSource)).toHaveBeenCalledTimes(2);
+    });
+    send(panel, { kind: 'checkoutBack' });
+    await sleep(0);
+    pending.release();
+    await sleep(40);
+    const html = lastHtml(panel);
+    expect(html).toContain(strings.checkoutPanel.stepForm);
+    expect(html).not.toContain(strings.checkoutPanel.checkedDisabledPreviewPending);
+    expect(html).not.toContain(strings.checkoutPanel.importCommitConfirmTitle);
+    expect(getActiveTask('checkout')).toBeUndefined();
+    expect(vscodeMock.warning).not.toContain(strings.checkoutPanel.importCommitConfirmTitle);
+    expect(store.records.size).toBe(0);
+  });
+
+  it('第二次枚举在途时再次开始：旧流程丢弃，只有最新流程弹一次确认并创建占位任务', async () => {
+    const src = makeSourceDir('start-reentry');
+    const panel = await openImportPanel(src);
+    await fillToReview(panel, src);
+    await armStart(panel);
+    const pending = gateNextEnumeration();
+    send(panel, { kind: 'startImport' });
+    await vi.waitFor(() => {
+      expect(vi.mocked(enumerateImportSource)).toHaveBeenCalledTimes(2);
+    });
+    send(panel, { kind: 'startImport' });
+    let activeAtConfirm = false;
+    let confirmCalls = 0;
+    vscodeMock.confirmImpl = async () => {
+      confirmCalls += 1;
+      activeAtConfirm = getActiveTask('checkout') !== undefined;
+      return undefined;
+    };
+    await vi.waitFor(() => {
+      expect(confirmCalls).toBe(1);
+    });
+    expect(activeAtConfirm).toBe(true);
+    pending.release();
+    await sleep(40);
+    // 仓库确认取消后哑任务按预命令出口移除；全流程只弹过一次仓库确认。
+    expect(confirmCalls).toBe(1);
+    expect(getActiveTask('checkout')).toBeUndefined();
+    expect(vscodeMock.warning.filter((message) => message === strings.checkoutPanel.importCommitConfirmTitle)).toHaveLength(1);
+  });
+
+  it('第二次枚举在途时取消范围确认：迟到结果不弹仓库确认、不建任务', async () => {
+    const src = makeSourceDir('start-unchecked');
+    const panel = await openImportPanel(src);
+    await fillToReview(panel, src);
+    await armStart(panel);
+    const pending = gateNextEnumeration();
+    let confirmCalls = 0;
+    vscodeMock.confirmImpl = async () => {
+      confirmCalls += 1;
+      return undefined;
+    };
+    send(panel, { kind: 'startImport' });
+    await vi.waitFor(() => {
+      expect(vi.mocked(enumerateImportSource)).toHaveBeenCalledTimes(2);
+    });
+    send(panel, { kind: 'syncInput', fieldId: 'checked', value: 'false', inputRevision: 3 });
+    await sleep(0);
+    pending.release();
+    await sleep(40);
+    const html = lastHtml(panel);
+    expect(html).toContain(strings.checkoutPanel.stepReview);
+    expect(html.match(/data-intent="startImport"[^>]*/)?.[0]).toContain('disabled');
+    expect(confirmCalls).toBe(0);
+    expect(vscodeMock.warning).not.toContain(strings.checkoutPanel.importCommitConfirmTitle);
+    expect(getActiveTask('checkout')).toBeUndefined();
+    expect(store.records.size).toBe(0);
+  });
+
+  it('第二次枚举在途时取消后再勾回：合法流程继续且仓库确认只出现一次', async () => {
+    const src = makeSourceDir('start-rechecked');
+    const panel = await openImportPanel(src);
+    await fillToReview(panel, src);
+    await armStart(panel);
+    const pending = gateNextEnumeration();
+    let confirmCalls = 0;
+    let activeAtConfirm = false;
+    vscodeMock.confirmImpl = async () => {
+      confirmCalls += 1;
+      activeAtConfirm = getActiveTask('checkout') !== undefined;
+      return undefined;
+    };
+    send(panel, { kind: 'startImport' });
+    await vi.waitFor(() => {
+      expect(vi.mocked(enumerateImportSource)).toHaveBeenCalledTimes(2);
+    });
+    send(panel, { kind: 'syncInput', fieldId: 'checked', value: 'false', inputRevision: 3 });
+    await sleep(0);
+    send(panel, { kind: 'syncInput', fieldId: 'checked', value: 'true', inputRevision: 4 });
+    await sleep(0);
+    // 重新勾回后、枚举尚未返回：合法流程应仍可继续。
+    expect(lastHtml(panel).match(/data-intent="startImport"[^>]*/)?.[0]).not.toContain('disabled');
+    pending.release();
+    await vi.waitFor(() => {
+      expect(confirmCalls).toBe(1);
+    });
+    expect(activeAtConfirm).toBe(true);
+    await sleep(40);
+    const html = lastHtml(panel);
+    expect(html).toContain(strings.checkoutPanel.stepReview);
+    expect(html.match(/<input type="checkbox" data-field-id="checked"[^>]*>/)?.[0]).toContain(' checked');
+    expect(confirmCalls).toBe(1);
+    expect(vscodeMock.warning.filter((message) => message === strings.checkoutPanel.importCommitConfirmTitle)).toHaveLength(1);
+    expect(getActiveTask('checkout')).toBeUndefined();
+  });
+
+  it('预览在途时返回并换源重新进入：迟到预览不回拉 review、新预览不被覆盖', async () => {
+    const src = makeSourceDir('preview-back-old');
+    const nextSource = makeSourceDir('preview-back-new', [['b.txt', 'b']]);
+    const pending = gateNextEnumeration();
+    const panel = await openImportPanel(src);
+    send(panel, { kind: 'syncInput', fieldId: 'url', value: TARGET_URL, inputRevision: 1 });
+    await sleep(0);
+    send(panel, { kind: 'importNext' });
+    await vi.waitFor(() => {
+      expect(vi.mocked(enumerateImportSource)).toHaveBeenCalledTimes(1);
+    });
+    send(panel, { kind: 'checkoutBack' });
+    await sleep(0);
+    pending.release();
+    await sleep(20);
+    expect(lastHtml(panel)).toContain(strings.checkoutPanel.stepForm);
+    expect(lastHtml(panel)).not.toContain(strings.checkoutPanel.checkedDisabledPreviewPending);
+
+    send(panel, { kind: 'syncInput', fieldId: 'sourceDir', value: nextSource, inputRevision: 2 });
+    await sleep(0);
+    send(panel, { kind: 'importNext' });
+    await awaitPreviewReady(panel);
+    const html = lastHtml(panel);
+    expect(html).toContain(strings.checkoutPanel.stepReview);
+    expect(html).toContain('b.txt');
+    // 面板标题仍展示入口目录；迟到的旧枚举行不得出现。
+    expect(html).toContain('data-row-id="preview:b.txt"');
+    expect(html).not.toContain('data-row-id="preview:a.txt"');
   });
 });

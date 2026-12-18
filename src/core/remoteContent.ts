@@ -31,6 +31,7 @@ import {
   assertSuccess,
   classifyAuthFailure,
   extractSvnErrorCodes,
+  withAuthScope,
 } from './errors';
 import {
   BINARY_PROBE_BYTES,
@@ -543,7 +544,12 @@ export async function downloadRemoteFile(
   }
   try {
     const result = await runToFileWithAuthRetry(svnPath, args, fileOptions);
-    assertSuccess(result, args, rest.cwd);
+    try {
+      assertSuccess(result, args, rest.cwd);
+    } catch (assertError) {
+      // 与 runOrThrowWithRunner 同口径：失败错误附上目标凭据作用域。
+      throw withAuthScope(assertError, fileOptions.authScope);
+    }
     return {
       status: 'downloaded',
       filePath: result.filePath ?? rest.targetPath,

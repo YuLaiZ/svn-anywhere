@@ -43,7 +43,13 @@ export interface RowSpec {
    * 导航目录节点：只组织路径，不是 SVN 提交目标；勾选是「聚合筛选后子树」
    * 的意图，展开/折叠是视图瞬时状态。折叠 key 用 id。
    */
-  nav?: { path: string };
+  nav?: {
+    path: string;
+    /** 按完整筛选结果计算的真实计数（不受折叠/切片影响）；缺省由渲染层从子行派生。 */
+    total?: number;
+    eligible?: number;
+    selected?: number;
+  };
   /** M2 本地变更路径树；导航节点与条目行统一用 children 嵌套。 */
   children?: RowSpec[];
 }
@@ -60,6 +66,8 @@ export interface FilterSpec {
 export interface ListSpec {
   id: string;
   columns: Array<{ key: string; label: string }>;
+  /** 条目总数（筛选、折叠与切片前）；缺省由 rows 派生（基座旧路径）。 */
+  entryCount?: number;
   groups?: Array<{
     id: string;
     label: string;
@@ -67,6 +75,16 @@ export interface ListSpec {
      * 这里的静态值仅作为无 rows 时的兜底。 */
     count?: number;
     selection?: 'none' | 'some' | 'all' | 'disabled';
+    /** 宿主按全量过滤结果计算的真实计数（不受折叠/切片影响）。 */
+    totalCount?: number;
+    /** 过滤后组内可勾选条目数。 */
+    eligibleCount?: number;
+    /** 过滤后组内可勾选且已勾选的条目数。 */
+    selectedCount?: number;
+    /** 组折叠态：true 时组内行省略、组头保留。 */
+    collapsed?: boolean;
+    /** 组尾切片信息（展开且未全部渲染时存在）。 */
+    more?: { remaining: number; nextSize: number };
   }>;
   rows: RowSpec[];
   filters?: FilterSpec[];

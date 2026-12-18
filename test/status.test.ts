@@ -372,3 +372,18 @@ describe('多目标 status（资源管理器多选批量）', () => {
     expect(result.entries.some((entry) => entry.path === 'outside.txt')).toBe(false);
   });
 });
+
+it('目录分批提交只覆盖本批显式路径，未勾选的已添加文件仍保留', () => {
+  const wc = lab.checkout('batch');
+  const files = Array.from({ length: 200 }, (_, i) => 'a/b/file' + i);
+  for (const file of [...files, 'a/skip']) writeFile(wc, file, 'x');
+  writeFile(wc, 'anchor', 'x');
+  lab.svn(['add', 'a', 'anchor'], wc);
+  const message = join(lab.root, 'batch.txt');
+  writeFileSync(message, 'batch');
+  const paths = ['a', 'a/b', 'anchor', ...files];
+  for (let i = 0; i < paths.length; i += 100) {
+    expect(lab.svn(buildCommitArgs(message, paths.slice(i, i + 100)), wc)).toContain('Committed revision');
+  }
+  expect(lab.svn(['status'], wc).trim()).toMatch(/^A\s+a\/skip$/);
+});

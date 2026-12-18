@@ -603,11 +603,11 @@ module.exports = async function (ctx) {
   ctx.check(propget(targetAt, 'svn:mergeinfo', '.') === `/branches/${fixture.branchName}:${rMixed}`, '目录名含 @ 的目标合并记录不符');
   ctx.step('目标目录名含 @ 时预览与合并正常，路径相对目标目录', `合并记录=${JSON.stringify(propget(targetAt, 'svn:mergeinfo', '.'))}`);
 
-  /* ---- 无凭据缓存：预览、复核与执行的远端命令各弹补录，带可写账号重试后成功 ---- */
-  // HTTPv2 受限仓库下隔离 HOME 没有凭据缓存：面板发起的每条远端命令都先认证
-  // 失败、各弹一次补录——预览时读取来源节点一次、dry-run 一次，确认后复核的
-  // dry-run 一次、执行一次，共 4 次。修订号全部动态读取，不依赖受限仓库已有的
-  // 修订数。
+  /* ---- 无凭据缓存：预览首次补录一次，复核与执行命中会话缓存 ---- */
+  // HTTPv2 受限仓库下隔离 HOME 没有凭据缓存；先清空阶段 1 的会话内存缓存，
+  // 让预览的第一条远端命令从首次认证开始。读取来源节点与 dry-run 并发同源
+  // 单飞，恰好弹一次补录；确认后复核的 dry-run 与执行都命中缓存，不再弹窗。
+  // 修订号全部动态读取，不依赖受限仓库已有的修订数。
   if (typeof ctx.urls.restricted !== 'string' || ctx.urls.restricted === ''
     || !ctx.accounts.rw.user || !ctx.accounts.rw.pass) {
     ctx.skip('无凭据缓存的合并预览与执行（HTTPv2）', '未提供 SVN_ANYWHERE_ACCEPTANCE_RESTRICTED 地址或可写账号环境变量');
@@ -728,18 +728,20 @@ module.exports = async function (ctx) {
         await fill(`^/branches/${MERGE_BRANCH}`, 'revision', String(mergedRevision));
         ctx.check(previewDisabledReason() === '', `无凭据缓存场景：单修订预览的按钮被禁用：${previewDisabledReason()}`);
         ctx.window.clear();
-        enqueuePrompts(2);
+        // 会话内存缓存可能保留前序领域的同源凭据；显式清空后核对首次补录。
+        await ctx.clearSessionCredentials();
+        enqueuePrompts(1);
         await send({ kind: 'mergePreview' });
         assertNoErrorBanner('无凭据缓存的预览');
         const previewCalls = ctx.window.calls;
-        const previewValues = checkPrompts('无凭据缓存下的预览', 2, previewCalls.filter((call) => call.method === 'showInputBox'));
+        const previewValues = checkPrompts('无凭据缓存下的预览', 1, previewCalls.filter((call) => call.method === 'showInputBox'));
         ctx.check(
-          previewCalls.length === 4,
-          `无凭据缓存：预览除两次补录外不应有别的窗口交互（实际 ${previewCalls.length} 次）：${ctx.window.describe().join('；')}；面板 busy=${state().busy}`,
+          previewCalls.length === 2,
+          `无凭据缓存：预览除一次补录外不应有别的窗口交互（实际 ${previewCalls.length} 次）：${ctx.window.describe().join('；')}；面板 busy=${state().busy}`,
         );
         ctx.check(
-          previewValues[1] === accounts.rw.user,
-          `无凭据缓存：预览的第二次补录在第一次之后，用户名输入框应预填可写账号：${JSON.stringify(previewValues)}`,
+          previewValues[0] === accounts.rw.user,
+          `无凭据缓存：预览的首次补录用户名输入框应预填可写账号：${JSON.stringify(previewValues)}`,
         );
         const previewRow = rowOf(MERGE_FILE);
         ctx.check(
@@ -757,19 +759,18 @@ module.exports = async function (ctx) {
           '无凭据缓存：预览改动了工作副本（状态或内容前后不一致）',
         );
         ctx.check(propget(targetNocache, 'svn:mergeinfo', '.') === '', '无凭据缓存：预览后出现了合并记录');
-        ctx.step('无凭据缓存：预览时读取来源节点与 dry-run 各弹出一次补录，补录后列出 README.md 且不改动工作副本', `${footer().summary}；来源 peg r${sourcePeg}`);
+        ctx.step('无凭据缓存：预览时读取来源节点与 dry-run 并发同源，恰好弹出一次补录，补录后列出 README.md 且不改动工作副本', `${footer().summary}；来源 peg r${sourcePeg}`);
 
         /* ---- 确认：复核的 dry-run 与执行各弹一次补录 ---- */
         ctx.window.clear();
         ctx.window.enqueue({ item: CONFIRM_BUTTON });
-        enqueuePrompts(2);
         await send({ kind: 'mergeConfirm' });
         ctx.check(state().busy === false, '无凭据缓存：合并执行后面板仍处于忙碌');
         assertNoErrorBanner('无凭据缓存的合并执行');
         const confirmCalls = ctx.window.calls;
         ctx.check(
-          JSON.stringify(confirmCalls.map((call) => call.method)) === JSON.stringify(['showWarningMessage', 'showInputBox', 'showInputBox', 'showInputBox', 'showInputBox']),
-          `无凭据缓存：确认后应恰好弹出一次模态确认与两次凭据补录（复核的 dry-run、执行），实际交互：${ctx.window.describe().join('；')}；面板 busy=${state().busy}`,
+          JSON.stringify(confirmCalls.map((call) => call.method)) === JSON.stringify(['showWarningMessage']),
+          `无凭据缓存：确认后应恰好弹出一次模态确认且复核与执行都命中会话缓存（零补录），实际交互：${ctx.window.describe().join('；')}；面板 busy=${state().busy}`,
         );
         const confirmMessage = String(confirmCalls[0].args[0]);
         ctx.check(
@@ -777,10 +778,10 @@ module.exports = async function (ctx) {
           `无凭据缓存：确认框正文缺少来源、目标或方式：${JSON.stringify(confirmMessage)}`,
         );
         ctx.check(!!confirmCalls[0].args[1] && confirmCalls[0].args[1].modal === true, '无凭据缓存：合并确认不是模态框');
-        const confirmValues = checkPrompts('无凭据缓存下的合并执行', 2, confirmCalls.slice(1));
+        const confirmValues = checkPrompts('无凭据缓存下的合并执行', 0, confirmCalls.slice(1));
         ctx.check(
-          confirmValues.every((value) => value === accounts.rw.user),
-          `无凭据缓存：复核与执行的两次补录，用户名输入框应全部预填可写账号：${JSON.stringify(confirmValues)}`,
+          confirmValues.length === 0,
+          `无凭据缓存：复核与执行不应再弹出补录，预览写入的会话缓存应直接命中：${JSON.stringify(confirmValues)}`,
         );
         const nocacheMergeinfo = propget(targetNocache, 'svn:mergeinfo', '.');
         const nocacheResult = kvOf('合并结果（以回读为准）');
@@ -796,8 +797,8 @@ module.exports = async function (ctx) {
         );
         ctx.check(state().writeLocked !== true, '无凭据缓存：合并后同副本的写入口没有恢复');
         await assertNoRecords('无凭据缓存的合并后');
-        ctx.step('无凭据缓存：确认后复核的 dry-run 与执行各弹出一次补录，合并成功，文件内容与合并记录与回读一致', JSON.stringify(nocacheResult));
-        ctx.step('无凭据缓存：合并面板全程补录 4 次（预览 2、复核 1、执行 1），操作记录无残留', `单修订 r${mergedRevision}；交互=${confirmCalls.map((call) => call.method).join(' → ')}`);
+        ctx.step('无凭据缓存：确认后复核的 dry-run 与执行都命中会话缓存，合并成功，文件内容与合并记录与回读一致', JSON.stringify(nocacheResult));
+        ctx.step('无凭据缓存：合并面板全程补录 1 次（预览并发单飞），复核与执行零补录，操作记录无残留', `单修订 r${mergedRevision}；交互=${confirmCalls.map((call) => call.method).join(' → ')}`);
       } finally {
         // 临时分支由测试侧删掉，受限仓库回到原状。
         const removed = removeBranch(sourceLocked);

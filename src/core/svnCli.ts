@@ -18,7 +18,7 @@ import { dirname } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEFAULT_ENCODING_FALLBACK, DEFAULT_OUTPUT_ENCODING, decodeBuffer, type DecodingFallbackNotice } from './encoding';
-import { INSUFFICIENT_DISK, OUTPUT_TOO_LARGE, SvnError, assertSuccess, classifyAuthFailure, extractSvnErrorCodes, isCertificateFailure, isNetworkFailure, tailText, type AuthFailureKind } from './errors';
+import { INSUFFICIENT_DISK, OUTPUT_TOO_LARGE, SvnError, assertSuccess, classifyAuthFailure, extractSvnErrorCodes, isCertificateFailure, isNetworkFailure, tailText, withAuthScope, type AuthFailureKind } from './errors';
 import { redactArgs } from './redact';
 
 export const DEFAULT_TIMEOUT_MS = 120_000;
@@ -890,7 +890,9 @@ async function executeWithAuthRetry(
       throw new Error('非零退出码没有被 assertSuccess 拦下');
     } catch (error) {
       if (!(error instanceof SvnError)) throw error;
-      failure = error;
+      // 命令级/进程级失败统一附上目标凭据作用域，宿主错误引导按 scope
+      // 判断会话凭据缓存（如 E175013 时提供「清除本次会话凭据」）。
+      failure = withAuthScope(error, options.authScope) as SvnError;
     }
     checkCancelled();
     const authKind = classifyAuthFailure(failure.stderr, options.authScope?.scheme);

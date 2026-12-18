@@ -16,6 +16,8 @@ import {
   defaultSelectedPaths,
   entryMatchesFilters,
   extFilterValue,
+  GROUP_PAGE_SIZE,
+  isCommitGroup,
   isSelectableEntry,
   mergeStatusEntries,
   statusFilterValue,
@@ -23,6 +25,7 @@ import {
   type CommitEntryMeta,
   type CommitSessionState,
 } from '../src/host/panel/commitModel';
+import { collectLeafRows } from '../src/host/panel/state';
 
 function meta(path: string, patch: Partial<CommitEntryMeta> = {}): CommitEntryMeta {
   return {
@@ -241,5 +244,135 @@ describe('前缀应用', () => {
     expect(applyPrefixToMessage('功能:英文冒号', prefixes, '修复')).toBe('修复:英文冒号');
     expect(applyPrefixToMessage('无前缀', prefixes, '修复')).toBe('修复：无前缀');
     expect(applyPrefixToMessage('修复：一次', prefixes, '修复')).toBe('修复：一次');
+  });
+});
+
+describe('提交面板分组折叠与单组切片（M7 3C-1）', () => {
+  const manyLocal = (count: number): CommitEntryMeta[] =>
+    Array.from({ length: count }, (_, i) => meta(`src/f${String(i).padStart(3, '0')}.ts`));
+
+  it('默认每组渲染前 200 条叶子：tree 与 list 模式一致，组计数与 more 为真实值', () => {
+    expect(GROUP_PAGE_SIZE).toBe(200);
+    for (const viewMode of ['tree', 'list'] as const) {
+      const state = buildPanelState(sessionOf(manyLocal(450), { viewMode }));
+      const group = state.list!.groups?.[0];
+      expect(state.list!.entryCount).toBe(450);
+      expect(state.list!.groups).toHaveLength(1);
+      expect(group?.id).toBe('local');
+      expect(group?.totalCount).toBe(450);
+      expect(group?.eligibleCount).toBe(450);
+      expect(group?.selectedCount).toBe(0);
+      expect(group?.collapsed).toBe(false);
+      expect(group?.more).toEqual({ remaining: 250, nextSize: 200 });
+      expect(collectLeafRows(state.list!.rows)).toHaveLength(200);
+    }
+  });
+
+  it('筛选后 totalCount/eligibleCount/selectedCount 是过滤后真实计数；hidden 只统计被筛选隐藏的已选项，与切片无关', () => {
+    const metas = manyLocal(450).map((item, i) =>
+      i % 2 === 0 ? item : meta(item.path, { wcStatus: 'added' }),
+    );
+    const last = metas[449]!;
+    const session = sessionOf(metas, {
+      selectedPaths: new Set([last.path]),
+      filters: { status: 'added', ext: 'all', changelist: 'all' },
+    });
+    const state = buildPanelState(session);
+    const group = state.list!.groups?.[0];
+    expect(group?.totalCount).toBe(225);
+    expect(group?.eligibleCount).toBe(225);
+    expect(group?.selectedCount).toBe(1);
+    // 第 450 条（index 449）在 added 组切片之外（added 顺序第 225 条），仍不计入 hidden。
+    expect(collectLeafRows(state.list!.rows)).toHaveLength(200);
+    expect(state.list!.selection).toEqual({ total: 1, visible: 1, hidden: 0 });
+  });
+
+  it('折叠组只保留组头：rows 为空、collapsed=true、无 more，selection 口径不变', () => {
+    const metas = manyLocal(450);
+    const session = sessionOf(metas, {
+      selectedPaths: new Set([metas[0]!.path]),
+      collapsedGroups: new Set(['local']),
+    });
+    const state = buildPanelState(session);
+    const group = state.list!.groups?.[0];
+    expect(state.list!.rows).toEqual([]);
+    expect(group?.collapsed).toBe(true);
+    expect(group?.totalCount).toBe(450);
+    expect(group?.more).toBeUndefined();
+    expect(state.list!.selection.total).toBe(1);
+    expect(state.list!.entryCount).toBe(450);
+  });
+
+  it('groupLimits 提高展开上限后整组渲染且无 more', () => {
+    const session = sessionOf(manyLocal(450), { groupLimits: { local: 450 } });
+    const state = buildPanelState(session);
+    expect(collectLeafRows(state.list!.rows)).toHaveLength(450);
+    expect(state.list!.groups?.[0]?.more).toBeUndefined();
+  });
+
+  it('过滤后为 0 的分组仍出现在 groups 中，totalCount 为 0', () => {
+    const metas = [meta('a.txt'), meta('u.txt', { wcStatus: 'unversioned', group: 'unversioned' })];
+    const session = sessionOf(metas, {
+      filters: { status: 'unversioned', ext: 'all', changelist: 'all' },
+    });
+    const groups = buildPanelState(session).list!.groups!;
+    expect(groups.map((group) => group.id)).toEqual(['local', 'unversioned']);
+    expect(groups[0]?.totalCount).toBe(0);
+    expect(groups[1]?.totalCount).toBe(1);
+  });
+
+  it('深层路径在切片建树后沿祖先链展示：200+1 场景 tree/list 均渲染 200 行，组尾剩余 1', () => {
+    const metas = [
+      ...Array.from({ length: 200 }, (_, i) => meta(`a/b/c/f${String(i).padStart(3, '0')}.ts`)),
+      meta('a/z.txt'),
+    ];
+    for (const viewMode of ['tree', 'list'] as const) {
+      const state = buildPanelState(sessionOf(metas, { viewMode }));
+      expect(collectLeafRows(state.list!.rows)).toHaveLength(200);
+      expect(state.list!.groups?.[0]?.more).toEqual({ remaining: 1, nextSize: 1 });
+      expect(state.list!.entryCount).toBe(201);
+    }
+    // tree 模式导航链保留到叶子（a → b → c），目录计数按完整过滤结果
+    // （勾选前 200 个 f 文件、z.txt 未选 → selected=200，与切片无关）。
+    const tree = buildPanelState(sessionOf(metas, {
+      selectedPaths: new Set(metas.slice(0, 200).map((item) => item.path)),
+    }));
+    const top = tree.list!.rows[0]!;
+    expect(top.nav?.path).toBe('a');
+    expect(top.nav?.total).toBe(201);
+    expect(top.nav?.eligible).toBe(201);
+    expect(top.nav?.selected).toBe(200);
+    expect(top.children?.[0]?.nav?.path).toBe('a/b');
+    expect(top.children?.[0]?.children?.[0]?.nav?.path).toBe('a/b/c');
+    expect(collectLeafRows([top])).toHaveLength(200);
+  });
+
+  it('仅深层文件（无浅层变更）单条也渲染 1 行（修正两层 hasContent 旧缺陷）', () => {
+    const state = buildPanelState(sessionOf([meta('src/app/components/x.ts')]));
+    expect(collectLeafRows(state.list!.rows)).toHaveLength(1);
+    const top = state.list!.rows[0]!;
+    expect(top.nav?.path).toBe('src');
+    expect(top.children?.[0]?.nav?.path).toBe('src/app');
+    expect(top.children?.[0]?.children?.[0]?.nav?.path).toBe('src/app/components');
+    expect(top.nav?.total).toBe(1);
+  });
+
+  it('夹具不填 collapsedGroups/groupLimits 时行为与现状一致（缺省上限 200、不折叠）', () => {
+    const state = buildPanelState(sessionOf([meta('a.txt'), meta('b.txt')]));
+    expect(collectLeafRows(state.list!.rows)).toHaveLength(2);
+    const group = state.list!.groups?.[0];
+    expect(group?.collapsed).toBe(false);
+    expect(group?.more).toBeUndefined();
+  });
+});
+
+describe('isCommitGroup 意图分组守卫', () => {
+  it('四个真实分组放行；其它字符串拒绝（控制器不维护第二份分组清单）', () => {
+    for (const group of ['local', 'unversioned', 'conflict', 'remote']) {
+      expect(isCommitGroup(group)).toBe(true);
+    }
+    expect(isCommitGroup('evil')).toBe(false);
+    expect(isCommitGroup('')).toBe(false);
+    expect(isCommitGroup('Local')).toBe(false);
   });
 });

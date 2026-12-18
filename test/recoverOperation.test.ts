@@ -6,13 +6,13 @@
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import type * as vscode from 'vscode';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OperationRegistry, setOperationRegistryForTest, type OperationRecord, type OperationStore } from '../src/core/operations';
 import { propertyDigest } from '../src/core/properties';
 import { repoLockKey } from '../src/core/workspaceLock';
-import { commandRecoverOperation } from '../src/host/commands/recoverOperation';
+import { commandRecoverOperation, listDirectory } from '../src/host/commands/recoverOperation';
 import { showOutput } from '../src/host/output';
 import { createSvnLab, writeFile, type SvnLab } from './helpers';
 
@@ -27,6 +27,20 @@ const ui = vi.hoisted(() => ({
   warnings: [] as string[],
 }));
 const logLine = vi.hoisted(() => vi.fn());
+const fsPromisesProbe = vi.hoisted(() => ({ readdirCalls: [] as string[] }));
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    readdir: (async (
+      path: Parameters<typeof actual.readdir>[0],
+      options: { withFileTypes: true },
+    ) => {
+      fsPromisesProbe.readdirCalls.push(String(path));
+      return actual.readdir(path, { withFileTypes: true });
+    }) as typeof actual.readdir,
+  };
+});
 const openBrowseTarget = vi.hoisted(() => vi.fn());
 const openConflictTarget = vi.hoisted(() => vi.fn());
 const openDepthPanel = vi.hoisted(() => vi.fn());
@@ -112,6 +126,7 @@ beforeEach(async () => {
   ui.information = [];
   ui.warnings = [];
   logLine.mockReset();
+  fsPromisesProbe.readdirCalls.length = 0;
   openBrowseTarget.mockReset();
   openConflictTarget.mockReset();
   openDepthPanel.mockReset();
@@ -476,7 +491,46 @@ describe('导出类记录的回扫', () => {
     const listed = lines();
     // 回扫标题一行、前 200 项、截断说明一行。
     expect(listed).toHaveLength(202);
-    expect(listed.slice(-1)).toEqual(['… 共 205 项，仅列出前 200 项']);
+    expect(listed.slice(-1)).toEqual(['… 超过 200 项，仅列出前 200 项']);
+  });
+
+  it('恰好 limit 项不截断并返回精确 total', async () => {
+    const destination = join(dir, 'exact-limit');
+    mkdirSync(destination, { recursive: true });
+    for (let index = 0; index < 200; index += 1) {
+      writeFileSync(join(destination, `f${String(index).padStart(3, '0')}.txt`), 'x');
+    }
+
+    const listing = await listDirectory(destination, 200);
+
+    expect(listing).toBeDefined();
+    expect(listing!.truncated).toBe(false);
+    expect(listing!.entries).toHaveLength(200);
+    expect(listing!.total).toBe(200);
+  });
+
+  it('达到截断上限后只探测下一项并提前终止', async () => {
+    const destination = join(dir, 'early-stop');
+    mkdirSync(join(destination, 'a'), { recursive: true });
+    mkdirSync(join(destination, 'b'), { recursive: true });
+    for (let index = 0; index < 200; index += 1) {
+      writeFileSync(join(destination, 'a', `f${String(index).padStart(3, '0')}.txt`), 'x');
+    }
+    writeFileSync(join(destination, 'b', 'x.txt'), 'x');
+    fsPromisesProbe.readdirCalls.length = 0;
+
+    const listing = await listDirectory(destination, 200);
+
+    expect(listing).toBeDefined();
+    expect(listing!.truncated).toBe(true);
+    expect(listing!.entries).toHaveLength(200);
+    expect(listing!.entries[0]).toBe('a/');
+    expect(listing!.total).toBeUndefined();
+    // DFS 候选顺序：填满 a 后下一项是 b；确认溢出后不得 readdir b。
+    const bDir = join(destination, 'b');
+    expect(fsPromisesProbe.readdirCalls).toContain(destination);
+    expect(fsPromisesProbe.readdirCalls).toContain(join(destination, 'a'));
+    expect(fsPromisesProbe.readdirCalls.some((path) => path === bDir || path.startsWith(bDir + sep))).toBe(false);
   });
 });
 

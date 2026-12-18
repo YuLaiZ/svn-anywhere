@@ -10,12 +10,9 @@ import { runOrThrow } from '../../core/svnCli';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
 import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, notifyWithOutput } from '../output';
-import { confirmModal } from '../ui/confirm';
+import { confirmPaths } from '../ui/confirm';
 import { resolveWorkingCopyTarget } from './target';
 import { beginDailyWrite, executeRecordedWrite, nodeKindFor, targetRelOf } from './dailyCommon';
-
-/** 确认框中路径清单的最大列举条目。 */
-const REVERT_LIST_LIMIT = 50;
 
 export async function commandRevert(uri?: vscode.Uri): Promise<void> {
   const target = await resolveWorkingCopyTarget(uri, strings.command.revert);
@@ -44,21 +41,14 @@ export async function commandRevert(uri?: vscode.Uri): Promise<void> {
   // 干净目录 status 无条目，类型以 stat 为准；missing 时由子条目前缀兜底。
   const isDir = nodeKindFor(relPath, target.targetPath, status.entries) === 'dir';
 
-  const listed = pending.slice(0, REVERT_LIST_LIMIT).map((entry) => `· ${entry.path}`);
-  const overflow =
-    pending.length > REVERT_LIST_LIMIT
-      ? [`· ${format(strings.list.moreSuffix, { count: String(pending.length) })}`]
-      : [];
   const impact = [
     format(strings.revert.confirmDetail, { count: String(pending.length) }),
-    ...listed,
-    ...overflow,
     isDir ? strings.revert.dirNote : '',
     strings.revert.irreversibleNote,
   ]
     .filter((line) => line.length > 0)
     .join('\n');
-  const confirmed = await confirmModal(impact, strings.revert.confirmButton);
+  const confirmed = await confirmPaths(impact, pending.map((entry) => entry.path), strings.revert.confirmButton);
   if (!confirmed) {
     return;
   }

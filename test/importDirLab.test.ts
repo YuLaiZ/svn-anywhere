@@ -120,7 +120,7 @@ describe('导入全链路（真实 svn）', () => {
       writeFileSync(join(src, '空 目录', 'deep', 'd.txt'), 'deep');
       symlinkSync('a&b.txt', join(src, 'link'));
 
-      const enumeration = enumerateImportSource(src, { ignorePatterns: readSvnConfigGlobalIgnores() });
+      const enumeration = await enumerateImportSource(src, { ignorePatterns: readSvnConfigGlobalIgnores() });
       expect(enumeration.blockers).toEqual([]);
       expect(enumeration.dirs).toEqual(['emptydir', '空 目录', '空 目录/deep']);
       const snapshot = enumerationToSnapshot(enumeration);
@@ -196,7 +196,7 @@ describe('导入全链路（真实 svn）', () => {
       const src = join(lab.root, 'src');
       mkdirSync(src);
       writeFileSync(join(src, 'a.txt'), 'x');
-      const enumeration = enumerateImportSource(src, { ignorePatterns: readSvnConfigGlobalIgnores() });
+      const enumeration = await enumerateImportSource(src, { ignorePatterns: readSvnConfigGlobalIgnores() });
       const snapshot = enumerationToSnapshot(enumeration);
 
       const targetUrl = buildImportTargetUrl(parentUrl, 'gone-later');
@@ -288,7 +288,7 @@ describe('global-ignores 同源对照（临时 HOME）', () => {
       writeFileSync(join(src, 'skip.ign'), 'a');
       writeFileSync(join(src, 'skip.ign2'), 'b');
       writeFileSync(join(src, 'keep.txt'), 'c');
-      const enumeration = enumerateImportSource(src, { ignorePatterns: patterns });
+      const enumeration = await enumerateImportSource(src, { ignorePatterns: patterns });
       expect(enumeration.entries.filter((e) => e.ignored).map((e) => e.path)).toEqual(['skip.ign', 'skip.ign2']);
       const snapshot = enumerationToSnapshot(enumeration);
 

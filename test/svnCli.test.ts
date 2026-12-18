@@ -319,16 +319,17 @@ describe('runOrThrow', () => {
       return { runner, calls };
     };
 
-    it('svn:// 的 E170001 Authorization failed 归 permission：不弹补录、只执行一次', async () => {
+    it('svn:// 的 E170001 Authorization failed 归 permission：不弹补录、只执行一次，抛出的错误携带 authScope', async () => {
       const fake = failingRunner('svn: E170001: Authorization failed\nsvn: E170000: ...');
       const getCredentials = vi.fn().mockResolvedValue({ username: 'u', password: 'p' });
+      const scope = { scheme: 'svn', host: 'host', port: 3690 } as const;
 
-      await expect(
-        runOrThrowWithRunner('svn', ['list', '--non-interactive', '--', 'svn://host/repo@'], {
-          authScope: { scheme: 'svn', host: 'host', port: 3690 },
-          getCredentials,
-        }, fake.runner),
-      ).rejects.toBeInstanceOf(SvnError);
+      const caught = await runOrThrowWithRunner('svn', ['list', '--non-interactive', '--', 'svn://host/repo@'], {
+        authScope: scope,
+        getCredentials,
+      }, fake.runner).catch((error: unknown) => error);
+      expect(caught).toBeInstanceOf(SvnError);
+      expect((caught as SvnError).authScope).toEqual(scope);
       expect(getCredentials).not.toHaveBeenCalled();
       expect(fake.calls).toHaveLength(1);
     });

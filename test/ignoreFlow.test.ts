@@ -18,7 +18,7 @@ import {
 } from '../src/core/operations';
 import { resetPanelRegistry } from '../src/host/panel/host';
 import { disposeOutputChannel, getOutputChannel, resetOutputState } from '../src/host/output';
-import { strings } from '../src/host/i18n';
+import { format, strings } from '../src/host/i18n';
 
 vi.mock('../src/core/nodeIdentity', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/core/nodeIdentity')>();
@@ -628,6 +628,8 @@ describe('P2 面板：保存', () => {
       await settle();
       panel.sendIntent({ kind: 'addRule' });
       await settle();
+      // 保存前覆盖防护读：磁盘值仍等于已保存值，才进入写回失败分支。
+      enqueue(snap(['*.log']), snap(['*.log']));
       vi.mocked(applyIgnoreSnapshot).mockRejectedValueOnce(new SvnError({
         message: 'svn: E155004: locked', command: ['propset'], code: 'E155004',
       }));
@@ -644,6 +646,84 @@ describe('P2 面板：保存', () => {
       expect(html).toContain('有未保存修改');
       // 提交链路未启动（未 checkout）。
       expect(vi.mocked(checkoutDepthEmpty)).not.toHaveBeenCalled();
+    } finally {
+      rmSync(lab, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('P2 面板：错误横幅复用中文摘要', () => {
+  async function openDirtyRule(lab: string): Promise<FakePanel> {
+    enqueue(snap(['*.log']), snap(['*.log']));
+    const panel = await openPanel(join(lab, 'src'), '*.log');
+    panel.sendIntent({ kind: 'syncInput', fieldId: 'draft', value: '.idea', inputRevision: 1 });
+    await settle();
+    panel.sendIntent({ kind: 'addRule' });
+    await settle();
+    return panel;
+  }
+
+  it('保存失败的可分类 SvnError 显示中文摘要加原始错误两行', async () => {
+    const lab = makeFakeWc();
+    try {
+      const panel = await openDirtyRule(lab);
+      // 保存前覆盖防护读：磁盘值仍等于已保存值，才进入写回失败分支。
+      enqueue(snap(['*.log']), snap(['*.log']));
+      vi.mocked(applyIgnoreSnapshot).mockRejectedValueOnce(new SvnError({
+        message: 'svn: E155004: Working copy locked',
+        stderr: 'svn: E155004: Working copy locked',
+        code: 'E155004',
+        command: ['svn', 'propset', '-F', '/tmp/ignore'],
+      }));
+      panel.sendIntent({ kind: 'saveIgnore' });
+      await settle(40);
+      const summary = format(strings.error.summaries.locked, { code: 'E155004' });
+      const original = format(strings.error.originalLine, { message: 'svn: E155004: Working copy locked' });
+      expect(panel.lastRender()!.html).toContain('写回失败，草稿已保留');
+      expect(panel.lastRender()!.html).toContain(`<pre>${summary}\n${original}</pre>`);
+    } finally {
+      rmSync(lab, { recursive: true, force: true });
+    }
+  });
+
+  it('保存失败的多行 stderr：横幅保留摘要与全部原始链行（不再只剩首行）', async () => {
+    const lab = makeFakeWc();
+    try {
+      const panel = await openDirtyRule(lab);
+      enqueue(snap(['*.log']), snap(['*.log']));
+      const stderrText = 'svn: E170013: Unable to connect to a repository\nsvn: E175013: access to /repo forbidden';
+      vi.mocked(applyIgnoreSnapshot).mockRejectedValueOnce(new SvnError({
+        message: stderrText,
+        stderr: stderrText,
+        code: 'E170013',
+        command: ['svn', 'propset', '-F', '/tmp/ignore'],
+      }));
+      panel.sendIntent({ kind: 'saveIgnore' });
+      await settle(40);
+      const summary = format(strings.error.summaries.permission, { code: 'E175013' });
+      const original = format(strings.error.originalLine, { message: stderrText });
+      const html = panel.lastRender()!.html;
+      expect(html).toContain('写回失败，草稿已保留');
+      // 横幅 detail 为「摘要 + 完整 message」：E175013 链行保留可见。
+      expect(html).toContain(`<pre>${summary}\n${original}</pre>`);
+      expect(html).toContain('svn: E175013: access to /repo forbidden');
+    } finally {
+      rmSync(lab, { recursive: true, force: true });
+    }
+  });
+
+  it('保存失败的普通 Error 保持原始 message', async () => {
+    const lab = makeFakeWc();
+    try {
+      const panel = await openDirtyRule(lab);
+      enqueue(snap(['*.log']), snap(['*.log']));
+      vi.mocked(applyIgnoreSnapshot).mockRejectedValueOnce(new Error('普通失败'));
+      panel.sendIntent({ kind: 'saveIgnore' });
+      await settle(40);
+      const html = panel.lastRender()!.html;
+      expect(html).toContain('写回失败，草稿已保留');
+      expect(html).toContain('<pre>普通失败</pre>');
+      expect(html).not.toContain(strings.error.originalLine.replace('{message}', ''));
     } finally {
       rmSync(lab, { recursive: true, force: true });
     }

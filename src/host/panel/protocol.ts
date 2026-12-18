@@ -87,6 +87,9 @@ export type Intent =
   | { kind: 'toggleRow'; rowId: string; selected: boolean }
   | { kind: 'syncInput'; fieldId: string; value: string; inputRevision: number }
   | { kind: 'toggleGroup'; groupId: string; selected: boolean }
+  | { kind: 'toggleGroupFold'; groupId: string }
+  | { kind: 'showMoreGroup'; groupId: string }
+  | { kind: 'showAllGroup'; groupId: string }
   | { kind: 'toggleTree'; nodeId: string; selected: boolean }
   | { kind: 'setView'; view: 'tree' | 'list' }
   | { kind: 'selectVisible' }
@@ -342,7 +345,8 @@ export type M4IntentKind = (typeof M4_INTENT_KINDS)[number];
 const INTENT_KINDS = new Set<string>([
   'refresh', 'openDiff', 'openFile', 'dismissBanner', 'bannerAction',
   'setFilter', 'clearFilters', 'toggleRow', 'syncInput',
-  'toggleGroup', 'toggleTree', 'setView', 'selectVisible', 'clearSelection',
+  'toggleGroup', 'toggleGroupFold', 'showMoreGroup', 'showAllGroup',
+  'toggleTree', 'setView', 'selectVisible', 'clearSelection',
   'selectChangelist', 'applyPrefix', 'managePrefixes', 'applyHistory', 'showHistory',
   'rowMore', 'submit', 'closePanel', 'resolveUnknown',
   'addRule', 'removeRule', 'fillOriginName', 'saveIgnore', 'submitIgnore',
@@ -603,6 +607,18 @@ function parseIntent(raw: unknown): { ok: true; intent: Intent } | { ok: false; 
         return { ok: false, reason: format(strings.panel.validation.booleanField, { label }) };
       }
       return { ok: true, intent: { kind, groupId: groupId.value, selected: raw.selected } };
+    }
+    case 'toggleGroupFold':
+    case 'showMoreGroup':
+    case 'showAllGroup': {
+      const groupId = readString(raw, 'groupId', label);
+      if (!groupId.ok) {
+        return { ok: false, reason: groupId.message };
+      }
+      if (groupId.value === '') {
+        return { ok: false, reason: format(strings.panel.validation.emptyField, { label: `${label}.groupId` }) };
+      }
+      return { ok: true, intent: { kind, groupId: groupId.value } as Intent };
     }
     case 'toggleTree': {
       const nodeId = readString(raw, 'nodeId', label);

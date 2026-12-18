@@ -17,13 +17,14 @@
  */
 import * as vscode from 'vscode';
 import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { matchesIgnoreRules, readIgnoreRules } from '../../../core/ignore';
 import { buildCommitArgs, COMMIT_BATCH_SIZE, parseCommitOutput } from '../../../core/commit';
-import { buildDeleteArgs, buildRevertArgs, listVersionedSubtree } from '../../../core/dailyOps';
+import { buildDeleteArgs, buildSubtreeInfoArgs, buildRevertArgs, listVersionedSubtree } from '../../../core/dailyOps';
 import { runStatus } from '../../../core/status';
 import { remoteChangedEntries, runRemoteStatus, type RemoteStatusResult } from '../../../core/remoteStatus';
 import { authScopeOfUrl, run, runOrThrow, type AuthScope, type RunOptions } from '../../../core/svnCli';
@@ -36,10 +37,11 @@ import {
   readSvnPath,
   readTimeoutMs,
 } from '../../config';
+import { describeSvnError, failureDetail as svnFailureDetail } from '../../errorGuide';
 import { format, strings } from '../../i18n';
 import { decodingRunOptions, logCommand, logExitCode, logLine, showOutputOnError } from '../../output';
 import { authRunOptions } from '../../auth';
-import { confirmModal } from '../../ui/confirm';
+import { confirmModal, confirmPaths } from '../../ui/confirm';
 import {
   resolveBatchTargetGroups,
   resolveWorkingCopyTarget,
@@ -59,6 +61,8 @@ import {
   buildPanelState,
   defaultSelectedPaths,
   entryMatchesFilters,
+  GROUP_PAGE_SIZE,
+  isCommitGroup,
   isSelectableEntry,
   mergeStatusEntries,
   selectionKeyOf,
@@ -77,8 +81,6 @@ const PREFIX_KEY = 'svnAnywhere.commitPrefixes';
 const MAX_PREFIXES = 10;
 const MAX_HISTORY = 20;
 const STASH_KEY_PREFIX = 'commitPanel.stash|';
-/** 删除目录确认框中影响子树的最大列举条数。 */
-const SUBTREE_LIST_LIMIT = 50;
 
 interface StashedCommitDraft {
   message: string;
@@ -321,6 +323,10 @@ async function loadSession(
     metas: [],
     selectedPaths: new Set(),
     viewMode: keepDraft ? (previous?.viewMode ?? 'tree') : 'tree',
+    // 视图态（折叠/展开上限）与 viewMode/filters 同口径：同目标重读保留，
+    // 新目标重置；只影响渲染，不改变选择与提交范围。
+    collapsedGroups: keepDraft ? new Set(previous?.collapsedGroups ?? []) : new Set(),
+    groupLimits: keepDraft ? { ...(previous?.groupLimits ?? {}) } : {},
     filters: keepDraft ? { ...(previous?.filters ?? allFilters()) } : allFilters(),
     message: keepDraft ? (previous?.message ?? '') : '',
     allowEmpty: readAllowEmptyCommitMessage(),
@@ -414,7 +420,7 @@ async function loadSession(
       return;
     }
     session.phase = 'loadError';
-    session.error = err instanceof Error ? err.message : String(err);
+    session.error = svnFailureDetail(err);
     pushRender();
   }
 }
@@ -485,6 +491,16 @@ async function runRemoteStatusWithAuth(
   });
 }
 
+/** lstat 成功即视为存在；访问失败按不存在处理（悬空符号链接 lstat 成功）。 */
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 元信息补齐（真实磁盘枚举）：
  * - 符号链接标记为叶节点（不跟随）；
@@ -497,6 +513,7 @@ async function runRemoteStatusWithAuth(
  */
 async function enrichMetas(metas: CommitEntryMeta[], wcRoot: string): Promise<boolean> {
   const svnPath = readSvnPath();
+  const knownPaths = new Set(metas.map((meta) => meta.path));
   const queue = [...metas];
   let enumerated = 0;
   let truncated = false;
@@ -506,16 +523,16 @@ async function enrichMetas(metas: CommitEntryMeta[], wcRoot: string): Promise<bo
       break;
     }
     const abs = join(wcRoot, meta.path);
-    if (meta.path !== '.' && existsSync(abs)) {
+    if (meta.path !== '.') {
       try {
-        const stat = lstatSync(abs);
+        const stat = await lstat(abs);
         if (stat.isSymbolicLink()) {
           meta.isSymlink = true;
           continue;
         }
         if (stat.isDirectory()) {
           meta.kind = 'dir';
-          meta.isNestedWc = existsSync(join(abs, '.svn'));
+          meta.isNestedWc = await pathExists(join(abs, '.svn'));
         }
       } catch {
         // 磁盘访问失败（权限等）：保持 status 元信息，不阻塞面板。
@@ -531,7 +548,7 @@ async function enrichMetas(metas: CommitEntryMeta[], wcRoot: string): Promise<bo
     // 未版本控制目录：枚举真实子项（svn status 不会进入）。
     let names: string[] = [];
     try {
-      names = readdirSync(abs);
+      names = await readdir(abs);
     } catch {
       continue;
     }
@@ -559,18 +576,18 @@ async function enrichMetas(metas: CommitEntryMeta[], wcRoot: string): Promise<bo
         truncated = true;
         continue;
       }
-      if (metas.some((existing) => existing.path === childPath)) {
+      if (knownPaths.has(childPath)) {
         continue;
       }
       let childKind: 'file' | 'dir' = 'file';
       let childSymlink = false;
       let childNestedWc = false;
       try {
-        const childStat = lstatSync(join(wcRoot, childPath));
+        const childStat = await lstat(join(wcRoot, childPath));
         childSymlink = childStat.isSymbolicLink();
         if (childStat.isDirectory() && !childSymlink) {
           childKind = 'dir';
-          childNestedWc = existsSync(join(wcRoot, childPath, '.svn'));
+          childNestedWc = await pathExists(join(wcRoot, childPath, '.svn'));
         }
       } catch {
         // 保留 file 兜底。
@@ -586,6 +603,7 @@ async function enrichMetas(metas: CommitEntryMeta[], wcRoot: string): Promise<bo
         isNestedWc: childNestedWc,
       };
       metas.push(child);
+      knownPaths.add(childPath);
       queue.push(child);
       enumerated += 1;
     }
@@ -664,9 +682,55 @@ async function onIntent(intent: Intent, context: { sessionId: string; busy: bool
       pushRender();
       return;
     }
+    // 折叠/展开上限是纯视图态：不改选择、不触发 svn、不置 busy；占用态
+    // 由宿主放行表守卫，控制器不重复防御。非法分组 ID 直接丢弃。
+    case 'toggleGroupFold': {
+      if (!isCommitGroup(intent.groupId)) {
+        return;
+      }
+      const collapsed = session.collapsedGroups ?? new Set();
+      if (collapsed.has(intent.groupId)) {
+        collapsed.delete(intent.groupId);
+      } else {
+        collapsed.add(intent.groupId);
+      }
+      session.collapsedGroups = collapsed;
+      pushRender();
+      return;
+    }
+    case 'showMoreGroup': {
+      if (!isCommitGroup(intent.groupId)) {
+        return;
+      }
+      session.groupLimits = {
+        ...session.groupLimits,
+        [intent.groupId]: (session.groupLimits?.[intent.groupId] ?? GROUP_PAGE_SIZE) + GROUP_PAGE_SIZE,
+      };
+      pushRender();
+      return;
+    }
+    case 'showAllGroup': {
+      if (!isCommitGroup(intent.groupId)) {
+        return;
+      }
+      session.groupLimits = { ...session.groupLimits, [intent.groupId]: Number.MAX_SAFE_INTEGER };
+      pushRender();
+      return;
+    }
     case 'toggleTree': {
-      const prefix = intent.nodeId.split('|').slice(1).join('|');
+      // 导航节点 ID 形如 `local|src/lib`：分组是操作范围的一部分——每个状态
+      // 组内按变更路径组织，目录勾选只聚合本分组筛选后的子树，不得波及
+      // 其他分组里同路径的条目（如 local 的 src 目录不选 unversioned 的
+      // src/private.txt）。非法分组前缀直接丢弃。
+      const [groupId, ...nodeParts] = intent.nodeId.split('|');
+      const prefix = nodeParts.join('|');
+      if (!isCommitGroup(groupId)) {
+        return;
+      }
       for (const meta of session.metas) {
+        if (meta.group !== groupId) {
+          continue;
+        }
         const inSubtree = meta.path === prefix || meta.path.startsWith(`${prefix}/`);
         if (inSubtree && entryMatchesFilters(meta, session.filters) && isSelectableEntry(meta)) {
           if (intent.selected) {
@@ -998,12 +1062,11 @@ async function finishInlineOperation(operationId: string | undefined): Promise<v
   await getOperationRegistry().finish(operationId);
 }
 
-/** 删除目录的影响子树清单（svn list -R 的版本控制条目，截断到上限）。 */
+/** 删除目录的影响子树清单（工作副本中的版本控制文件）。 */
 async function listDeletionSubtree(svnPath: string, wcRoot: string, dirPath: string): Promise<string[]> {
-  // 子树枚举失败不阻塞删除确认：core 返回空清单，确认框仍列目录本身。
   return listVersionedSubtree(svnPath, wcRoot, dirPath, {
     ...runOptions(wcRoot),
-    onExit: logCommand(svnPath, ['list', '-R', '--', escapePeg(dirPath)], wcRoot, 'commit'),
+    onExit: logCommand(svnPath, buildSubtreeInfoArgs(dirPath), wcRoot, 'commit'),
   });
 }
 
@@ -1059,19 +1122,17 @@ async function deleteEntry(meta: CommitEntryMeta): Promise<void> {
   // 目录删除是结构性删除：确认框枚举完整影响子树（版本控制条目清单）。
   let subtree: string[] = [];
   if (meta.kind === 'dir') {
-    subtree = await listDeletionSubtree(svnPath, startedTarget.wcRoot, meta.path);
+    try {
+      subtree = await listDeletionSubtree(svnPath, startedTarget.wcRoot, meta.path);
+    } catch (err) {
+      if (handle?.sessionId === startedSessionId) showErrorBanner(err);
+      return;
+    }
   }
-  const subtreeLines = subtree.length
-    ? subtree.slice(0, SUBTREE_LIST_LIMIT).map((path) => `· ${meta.path}/${path}`).join('\n') +
-      (subtree.length > SUBTREE_LIST_LIMIT
-        ? `\n· ${format(strings.list.moreSuffix, { count: String(subtree.length) })}`
-        : '')
-    : '';
-  const impact =
-    meta.kind === 'dir'
-      ? `${strings.panel.deleteConfirmDetail}\n${meta.path}\n${subtreeLines}\n${strings.panel.deleteDirNote}`
-      : `${strings.panel.deleteConfirmDetail}\n${meta.path}`;
-  const confirmed = await confirmModal(impact, strings.commit.continueButton);
+  const impact = meta.kind === 'dir'
+    ? `${strings.panel.deleteConfirmDetail}\n${meta.path}${subtree.length ? `（列出 ${subtree.length} 个文件）` : ''}\n${strings.panel.deleteDirNote}`
+    : `${strings.panel.deleteConfirmDetail}\n${meta.path}`;
+  const confirmed = await confirmPaths(impact, subtree.map((path) => meta.path + '/' + path), strings.commit.continueButton, 'commit');
   if (!confirmed) {
     return;
   }
@@ -1152,7 +1213,7 @@ function showErrorBanner(err: unknown): void {
   if (!session) {
     return;
   }
-  session.error = err instanceof Error ? err.message : String(err);
+  session.error = svnFailureDetail(err);
   session.phase = 'ready';
   pushRender();
   showOutputOnError('commit');
@@ -1236,7 +1297,8 @@ async function performCommit(sessionId: string): Promise<void> {
     const hasMissing = selected.some((meta) => meta.wcStatus === 'missing');
     if (hasMissing || hidden > 0) {
       const review = buildReviewMessage(selected, hidden, hasMissing);
-      const confirmed = await confirmModal(review, strings.commit.continueButton);
+      const paths = selected.map((meta) => meta.wcStatus === 'missing' ? '[删除] ' + meta.path : meta.path);
+      const confirmed = await confirmPaths(review, paths, strings.commit.continueButton, 'commit');
       if (!handle || handle.sessionId !== sessionId) {
         return;
       }
@@ -1315,7 +1377,7 @@ async function performCommit(sessionId: string): Promise<void> {
           if (activeOperationId === operationId) {
             activeOperationId = undefined;
           }
-          const failureText = `${err instanceof Error ? err.message : String(err)}\n${strings.panel.addFailedDetail}`;
+          const failureText = `${svnFailureDetail(err)}\n${strings.panel.addFailedDetail}`;
           await loadSession(panel.sessionId, target, { initial: false });
           if (session) {
             session.phase = 'ready';
@@ -1332,7 +1394,8 @@ async function performCommit(sessionId: string): Promise<void> {
     // 分批提交：每批成功即时记录 revision（操作注册表持久化）。
     s.phase = 'committing';
     pushRenderFor(s, panel);
-    const paths = selected.map((meta) => meta.path);
+    // 非递归提交时，新父目录必须先于子项进入版本库。
+    const paths = selected.map((meta) => meta.path).sort((a, b) => segmentCount(a) - segmentCount(b));
     const revisions: number[] = [];
     const committed: string[] = [];
     let failure: unknown;
@@ -1370,7 +1433,7 @@ async function performCommit(sessionId: string): Promise<void> {
             /empty commit|空日志/i.test(err.message)
           ) {
             // 空说明兜底（M1 保留）：-m "" 重试一次。
-            const retryArgs = ['commit', '--non-interactive', '-m', '', ...batch.map((p) => escapePeg(p))];
+            const retryArgs = buildCommitArgs(undefined, batch);
             try {
               const result = await runOrThrow(svnPath, retryArgs, {
                 ...runOptions(s.wcRoot),
@@ -1434,11 +1497,12 @@ async function performCommit(sessionId: string): Promise<void> {
         activeOperationId = undefined;
       }
       s.phase = 'ready';
-      const failureText = failure instanceof Error ? failure.message : String(failure);
+      const failureText = svnFailureDetail(failure);
       s.error = failureText;
       pushRenderFor(s, panel);
       showOutputOnError('commit');
-      void vscode.window.showErrorMessage(errorFirstLine(failureText));
+      // Toast 首行优先中文摘要（可分类错误）；未分类保持原首行。
+      void vscode.window.showErrorMessage(describeSvnError(failure) ?? errorFirstLine(failureText));
       return;
     }
 
@@ -1446,7 +1510,7 @@ async function performCommit(sessionId: string): Promise<void> {
       // 部分成功：记录每批 revision；重试前先刷新实际状态。
       s.result = { kind: 'partial', revisions, committedIds: committed };
       s.phase = 'ready';
-      s.error = failure instanceof Error ? failure.message : String(failure);
+      s.error = svnFailureDetail(failure);
       await finishCommitRefresh(registry, s, panel, sessionId, operationId, false);
       return;
     }
@@ -1485,12 +1549,12 @@ async function performCommit(sessionId: string): Promise<void> {
       return;
     }
     s.phase = processLevel ? 'unknown' : 'ready';
-    const failureText = err instanceof Error ? err.message : String(err);
+    const failureText = svnFailureDetail(err);
     s.error = failureText;
     pushRenderFor(s, panel);
     showOutputOnError('commit');
     if (s.phase !== 'unknown') {
-      void vscode.window.showErrorMessage(errorFirstLine(failureText));
+      void vscode.window.showErrorMessage(describeSvnError(err) ?? errorFirstLine(failureText));
     }
   }
 }
@@ -1561,7 +1625,7 @@ async function finishCommitRefresh(
   } catch (err) {
     // 提交成功（含部分成功）但刷新失败：明确已提交，重读后才能再次提交。
     s.phase = 'stale';
-    s.error = err instanceof Error ? err.message : String(err);
+    s.error = svnFailureDetail(err);
     pushRenderFor(s, panel);
     showOutputOnError('commit');
     // 提交本身已成功：即使刷新失败也要回显 revision，不把刷新失败误读为提交失败。
@@ -1647,11 +1711,6 @@ function buildReviewMessage(
   if (hidden > 0) {
     lines.push(format(strings.panel.reviewHiddenSuffix, { count: String(hidden) }));
   }
-  lines.push('');
-  for (const meta of selected) {
-    lines.push(`· ${meta.path}`);
-  }
-  lines.push('');
   if (selected.some((meta) => meta.group === 'unversioned')) {
     lines.push(strings.panel.reviewAddNote);
   }
@@ -1762,7 +1821,7 @@ async function resolveUnknown(sessionId: string): Promise<void> {
       return;
     }
     session.phase = 'unknown';
-    session.error = err instanceof Error ? err.message : String(err);
+    session.error = svnFailureDetail(err);
     pushRender();
   }
 }

@@ -1631,6 +1631,36 @@ async function handleSwitchMode(sessionId: string): Promise<void> {
 
 /* ------------------------------ 导入流程（§5） ------------------------------ */
 
+/** 导入预览/开始流程代次：异步枚举窗口内的返回、换源或重新发起使旧流程作废。 */
+let importFlowGeneration = 0;
+
+interface ImportFlowBaseline {
+  generation: number;
+  sessionId: string;
+  step: CheckoutPanelState['step'];
+  sourceDir: string;
+}
+
+function beginImportFlow(sessionId: string, s: CheckoutPanelState): ImportFlowBaseline {
+  return {
+    generation: ++importFlowGeneration,
+    sessionId,
+    step: s.step,
+    sourceDir: normalizePath(s.form.sourceDir),
+  };
+}
+
+/** await 后仍属当前流程：代次最新、面板/会话未切换，且步骤与源目录未变化。 */
+function importFlowLive(flow: ImportFlowBaseline): boolean {
+  if (flow.generation !== importFlowGeneration || !handle || !session ||
+    handle.sessionId !== flow.sessionId || session.sessionId !== flow.sessionId) {
+    return false;
+  }
+  return session.mode === 'import' &&
+    session.step === flow.step &&
+    normalizePath(session.form.sourceDir) === flow.sourceDir;
+}
+
 /** 会话存活的守卫变更（await 返回后套用模型转移；面板销毁/会话切换时空转）。 */
 function applyIfLive(sessionId: string, mutate: (s: CheckoutPanelState) => CheckoutPanelState): void {
   if (!handle || !session || handle.sessionId !== sessionId || session.sessionId !== sessionId) {
@@ -1645,7 +1675,7 @@ function applyIfLive(sessionId: string, mutate: (s: CheckoutPanelState) => Check
  * 配置解析失败与源不可枚举都按「无法完整确认范围」返回可读原因（阻止
  * 勾选确认与开始的基线）。
  */
-function enumerateImport(sourceDir: string): { enumeration?: ImportEnumeration; error?: string } {
+async function enumerateImport(sourceDir: string): Promise<{ enumeration?: ImportEnumeration; error?: string }> {
   let patterns: string[];
   try {
     patterns = readSvnConfigGlobalIgnores();
@@ -1653,7 +1683,7 @@ function enumerateImport(sourceDir: string): { enumeration?: ImportEnumeration; 
     return { error: strings.checkoutPanel.importPreviewIgnoreFailedNotice };
   }
   try {
-    return { enumeration: enumerateImportSource(sourceDir, { ignorePatterns: patterns }) };
+    return { enumeration: await enumerateImportSource(sourceDir, { ignorePatterns: patterns }) };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -1840,23 +1870,24 @@ async function runImportPreview(sessionId: string, compare: boolean): Promise<vo
   if (s.mode !== 'import') {
     return;
   }
-  const enumerated = enumerateImport(s.form.sourceDir);
-  if (enumerated.error) {
-    session = setPreviewError(s, enumerated.error);
-    pushRender();
+  const flow = beginImportFlow(sessionId, s);
+  const enumerated = await enumerateImport(s.form.sourceDir);
+  if (!importFlowLive(flow)) {
+    return;
+  }
+  const previewError = enumerated.error;
+  if (previewError) {
+    applyIfLive(sessionId, (current) => setPreviewError(current, previewError));
     return;
   }
   const enumeration = enumerated.enumeration!;
   if (compare) {
-    const checked = checkImportScope(session, enumeration);
-    if (checked.review.scopeChanged === 'source') {
-      session = checked;
-      pushRender();
+    applyIfLive(sessionId, (current) => checkImportScope(current, enumeration));
+    if (!importFlowLive(flow) || session.review.scopeChanged === 'source') {
       return;
     }
-    session = checked;
   }
-  session = setPreview(session, enumeration);
+  applyIfLive(sessionId, (current) => setPreview(current, enumeration));
   resetImportPreviewView();
   pushRender();
 }
@@ -1904,6 +1935,7 @@ async function handleStartImport(sessionId: string): Promise<void> {
     return;
   }
   const sourceDir = normalizePath(s.form.sourceDir);
+  const flow = beginImportFlow(sessionId, s);
   const url = s.form.url;
   const message = s.form.message;
   const nameMode = s.form.nameMode;
@@ -1914,8 +1946,8 @@ async function handleStartImport(sessionId: string): Promise<void> {
   const basisDigest = basisSnapshot ? snapshotDigest(basisSnapshot) : null;
 
   // 第二次快照比对（点开始时；review 进入是第一次）。
-  const second = enumerateImport(sourceDir);
-  if (!handle || !session || handle.sessionId !== sessionId) {
+  const second = await enumerateImport(sourceDir);
+  if (!importFlowLive(flow) || !session.review.checked || importConfirmBlockReason(session.review) !== null) {
     return;
   }
   if (second.error) {
@@ -1955,7 +1987,11 @@ async function handleStartImport(sessionId: string): Promise<void> {
 
   // 任务启动递增（任务创建时点、busy 开始之前）+ 任务开始清草稿 + 哑任务
   // 创建（§5：确认框打开前进 taskRegistry——busy 承载确认框停留与重检
-  // 窗口，一切未发起出口经任务移除收口）。
+  // 窗口，一切未发起出口经任务移除收口）。创建前兜底校验：仍无 busy/哑任务，
+  // 旧流程失效或用户已撤销范围确认时静默退出才是干净出口。
+  if (!importFlowLive(flow) || !session.review.checked || importConfirmBlockReason(session.review) !== null) {
+    return;
+  }
   bumpResultEpoch('checkout');
   clearDraft(scope.entryKey, scope.mode);
   const formSnapshot = toDraft(session);
@@ -1999,7 +2035,7 @@ async function handleStartImport(sessionId: string): Promise<void> {
   }
 
   // 第三次快照比对（确认通过后、与远端重检同时点；先于远端重检执行）。
-  const third = enumerateImport(sourceDir);
+  const third = await enumerateImport(sourceDir);
   const thirdDigest = third.enumeration ? snapshotDigest(enumerationToSnapshot(third.enumeration)) : null;
   if (third.error) {
     // 源无法枚举：无法完整确认范围——按 sourceChanged 出口（清勾选经 setPreviewError）。

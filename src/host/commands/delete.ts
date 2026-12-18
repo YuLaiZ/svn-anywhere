@@ -6,18 +6,15 @@
  */
 import * as vscode from 'vscode';
 import { existsSync } from 'node:fs';
-import { buildDeleteArgs, listVersionedSubtree } from '../../core/dailyOps';
+import { buildDeleteArgs, buildSubtreeInfoArgs, listVersionedSubtree } from '../../core/dailyOps';
 import { runStatus } from '../../core/status';
 import { runOrThrow } from '../../core/svnCli';
 import { readSvnPath, readTimeoutMs } from '../config';
 import { format, strings } from '../i18n';
 import { createLineBuffer, decodingRunOptions, logCommand, logExitCode, notifyWithOutput } from '../output';
-import { confirmModal } from '../ui/confirm';
+import { confirmPaths } from '../ui/confirm';
 import { resolveWorkingCopyTarget } from './target';
 import { beginDailyWrite, executeRecordedWrite, nodeKindFor, targetRelOf } from './dailyCommon';
-
-/** 确认框中影响子树的最大列举条目（与提交面板行内删除一致）。 */
-const SUBTREE_LIST_LIMIT = 50;
 
 export async function commandDelete(uri?: vscode.Uri): Promise<void> {
   const target = await resolveWorkingCopyTarget(uri, strings.command.delete);
@@ -45,32 +42,22 @@ export async function commandDelete(uri?: vscode.Uri): Promise<void> {
   const kind = nodeKindFor(relPath, target.targetPath, status.entries);
   const missing = own?.wcStatus === 'missing';
 
-  // 目录删除是结构性删除：确认框枚举版本控制子树（missing 目录同样枚举仓库侧清单）。
+  // 目录删除是结构性删除：确认框枚举版本控制子树（含工作副本中缺失的版本控制文件）。
   let subtree: string[] = [];
   if (kind === 'dir') {
     subtree = await listVersionedSubtree(svnPath, target.wcRoot, relPath, {
       ...runOptions,
-      onExit: logCommand(svnPath, ['list', '-R', '--', relPath], target.wcRoot),
+      onExit: logCommand(svnPath, buildSubtreeInfoArgs(relPath), target.wcRoot),
     });
   }
-  const subtreeLines = subtree.length
-    ? subtree
-        .slice(0, SUBTREE_LIST_LIMIT)
-        .map((path) => `· ${relPath}/${path}`)
-        .join('\n') +
-      (subtree.length > SUBTREE_LIST_LIMIT
-        ? `\n· ${format(strings.list.moreSuffix, { count: String(subtree.length) })}`
-        : '')
-    : '';
-
   const detail = missing
     ? format(strings.deleteOp.confirmDetailMissing, { path: relPath })
     : `${strings.deleteOp.confirmDetail}\n${relPath}`;
   const impact =
-    `${detail}${subtreeLines ? `\n${subtreeLines}` : ''}` +
+    detail + (subtree.length ? `（列出 ${subtree.length} 个文件）` : '') +
     (kind === 'dir' ? `\n${strings.deleteOp.dirNote}` : '') +
     `\n${strings.deleteOp.irreversibleNote}`;
-  const confirmed = await confirmModal(impact, strings.deleteOp.confirmButton);
+  const confirmed = await confirmPaths(impact, subtree.map((path) => relPath + '/' + path), strings.deleteOp.confirmButton);
   if (!confirmed) {
     return;
   }

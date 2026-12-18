@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { readdirSync, statSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { SvnError } from '../../core/errors';
 import { parseLogXml } from '../../core/history';
@@ -47,6 +47,9 @@ const KEEP_CURRENT = '保留现状并结束恢复';
  */
 const NODE_NOT_FOUND = /\bW170000\b|\bE160013\b/;
 
+/** 导出回扫列出的最大条数；超出时确认存在溢出后提前终止。 */
+const EXPORT_LISTING_LIMIT = 200;
+
 function within(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
@@ -84,30 +87,45 @@ export async function commandRecoverOperation(uri?: vscode.Uri): Promise<void> {
     record,
   })), { placeHolder: '选择要查看或恢复的操作' });
   if (!choice) return;
+  await continueRecovery(choice.record);
+}
+
+/**
+ * 从「已选定记录」开始的恢复回扫：按记录自己的键刷新、转发归属面板、
+ * 租约内按类别读回现状。右键恢复入口与错误弹窗的专用恢复引导共用，
+ * 引导方拿到的是产生错误的操作记录本身。request.cleanupRequested 表示
+ * 用户已在错误弹窗上明确请求清理（svn 已断言副本有锁），回扫不再只依赖
+ * status 的锁状态启发式；右键入口不传该标志，回扫口径与既有行为一致。
+ */
+export async function continueRecovery(
+  record: OperationRecord,
+  request?: { cleanupRequested?: boolean },
+): Promise<void> {
+  const registry = getOperationRegistry();
   // 按所选记录自己的键刷新：仓库类是仓库键，导出类是目的路径，都与右键命中的副本无关。
-  const key = lockKeyOf(choice.record);
+  const key = lockKeyOf(record);
   await registry.refreshWorkspace(key);
-  const record = registry.pendingForWcRoot(key).find((item) => item.operationId === choice.record.operationId);
-  if (!record) {
+  const latest = registry.pendingForWcRoot(key).find((item) => item.operationId === record.operationId);
+  if (!latest) {
     void vscode.window.showInformationMessage('该操作已结束，请刷新状态。');
     return;
   }
-  if (kindOf(record) === 'depth-edit' && record.depthIntent) {
-    await openDepthPanel({ wcRoot: key, targetPath: record.depthIntent.scopePath });
+  if (kindOf(latest) === 'depth-edit' && latest.depthIntent) {
+    await openDepthPanel({ wcRoot: key, targetPath: latest.depthIntent.scopePath });
     return;
   }
-  const command = ownerCommand(record);
+  const command = ownerCommand(latest);
   if (command) {
-    const target = record.historyUpdateIntent?.targetRelPath ?? record.targetRelPath;
-    const uri2 = vscode.Uri.file(resolve(record.targetPath ?? key, target));
+    const target = latest.historyUpdateIntent?.targetRelPath ?? latest.targetRelPath;
+    const uri2 = vscode.Uri.file(resolve(latest.targetPath ?? key, target));
     await vscode.commands.executeCommand(command, uri2);
     return;
   }
-  if (record.phase !== 'unknown') {
+  if (latest.phase !== 'unknown') {
     void vscode.window.showWarningMessage('该操作仍在执行，结束后可重新检查。');
     return;
   }
-  const settled = await registry.withRecoveryLease(record.operationId, (latest) => reviewRecord(latest));
+  const settled = await registry.withRecoveryLease(latest.operationId, (current) => reviewRecord(current, request));
   if (settled === undefined) void vscode.window.showWarningMessage('暂时无法取得回扫权限，请稍后重试。');
 }
 
@@ -120,12 +138,13 @@ function describe(record: OperationRecord): string {
   }
 }
 
-/** 按类别回扫：各回扫只在持有对应租约时进行，结论限于已读到的现状，不重发命令。 */
-function reviewRecord(record: OperationRecord): Promise<boolean> {
+/** 按类别回扫：各回扫只在持有对应租约时进行，不自动重发原命令。
+ * cleanupRequested 只对工作副本类有意义，仓库类与导出类不涉及副本锁。 */
+function reviewRecord(record: OperationRecord, request?: { cleanupRequested?: boolean }): Promise<boolean> {
   switch (classOf(record)) {
     case 'repository': return reviewRepositoryWrite(record);
     case 'export': return reviewExport(record);
-    default: return reviewCurrentState(record);
+    default: return reviewCurrentState(record, request);
   }
 }
 
@@ -247,12 +266,12 @@ async function readNode(svn: string, url: string, options: RunOptions): Promise<
 async function reviewExport(record: OperationRecord): Promise<boolean> {
   const destination = record.exportIntent?.destinationPath ?? record.wcRoot;
   logLine(`操作回扫 · 导出 · ${record.exportIntent?.sourcePath ?? '未知来源'} → ${destination}`);
-  const listing = listDirectory(destination, 200);
+  const listing = await listDirectory(destination, EXPORT_LISTING_LIMIT);
   if (listing === undefined) {
     logLine('目的目录不存在，没有留下内容。');
   } else {
     for (const entry of listing.entries) logLine(entry);
-    if (listing.truncated) logLine(`… 共 ${listing.total} 项，仅列出前 ${listing.entries.length} 项`);
+    if (listing.truncated) logLine(`… 超过 ${EXPORT_LISTING_LIMIT} 项，仅列出前 ${listing.entries.length} 项`);
     else if (listing.total === 0) logLine('目的目录为空。');
     else logLine(`共 ${listing.total} 项`);
   }
@@ -265,34 +284,66 @@ async function reviewExport(record: OperationRecord): Promise<boolean> {
   return true;
 }
 
+export interface DirectoryListing {
+  entries: string[];
+  truncated: boolean;
+  /** 实际总数；截断后总数未知，不给估算值。 */
+  total?: number;
+}
+
+interface DirectoryFrame {
+  absDir: string;
+  prefix: string;
+  names?: Array<{ name: string; isDirectory(): boolean }>;
+  index: number;
+}
+
 /**
  * 列出目录的全部内容（相对路径，目录以 `/` 结尾，不跟随符号链接）。
- * 超过 limit 时只保留前 limit 项并标记截断；目录不存在或是文件时返回 undefined。
+ * 达到 limit 后最多只探测下一项确认溢出，随后立即终止遍历；目录不存在
+ * 或是文件时返回 undefined，其余错误原样抛出。
  */
-function listDirectory(root: string, limit: number): { entries: string[]; total: number; truncated: boolean } | undefined {
+export async function listDirectory(root: string, limit: number): Promise<DirectoryListing | undefined> {
   let rootStat;
   try {
-    rootStat = statSync(root);
+    rootStat = await stat(root);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
   if (!rootStat.isDirectory()) return undefined;
+
   const entries: string[] = [];
-  let total = 0;
   let truncated = false;
-  const walk = (dir: string, prefix: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-      const path = prefix + entry.name;
-      total += 1;
-      if (entries.length < limit) entries.push(entry.isDirectory() ? path + '/' : path);
-      else truncated = true;
-      if (entry.isDirectory()) walk(join(dir, entry.name), path + '/');
+  // 惰性展开的 DFS 栈：先按序检查当前层，目录作为下一候选展开，保证
+  // “最多探测 1 项”时访问的也是既有 DFS 顺序中的真实下一项。
+  const stack: DirectoryFrame[] = [{ absDir: root, prefix: '', index: 0 }];
+  while (stack.length > 0) {
+    const frame = stack.at(-1)!;
+    if (frame.names === undefined) {
+      frame.names = (await readdir(frame.absDir, { withFileTypes: true }))
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      frame.index = 0;
+      continue;
     }
-  };
-  walk(root, '');
-  return { entries, total, truncated };
+    if (frame.index >= frame.names.length) {
+      stack.pop();
+      continue;
+    }
+    const entry = frame.names[frame.index];
+    frame.index += 1;
+    if (entries.length >= limit) {
+      truncated = true;
+      break;
+    }
+    const path = frame.prefix + entry.name;
+    entries.push(entry.isDirectory() ? path + '/' : path);
+    if (entry.isDirectory()) {
+      stack.push({ absDir: join(frame.absDir, entry.name), prefix: path + '/', index: 0 });
+    }
+  }
+  return truncated ? { entries, truncated } : { entries, truncated, total: entries.length };
 }
 
 /**
@@ -320,7 +371,7 @@ async function logPropertyComparison(record: OperationRecord, svn: string, optio
   logLine(`属性 ${intent.name} 的当前值与记录不一致（记录为${intent.action === 'del' ? '删除' : '设置另一个值'}）：${shown}`);
 }
 
-async function reviewCurrentState(record: OperationRecord): Promise<boolean> {
+async function reviewCurrentState(record: OperationRecord, request?: { cleanupRequested?: boolean }): Promise<boolean> {
   const root = record.wcRoot;
   if (findWorkingCopy(root) !== root) throw new Error('原工作副本身份无法确认，写入限制仍保留');
   const targets = (record.explicitPaths?.length ? record.explicitPaths : [record.targetRelPath])
@@ -329,16 +380,35 @@ async function reviewCurrentState(record: OperationRecord): Promise<boolean> {
   const svn = readSvnPath();
   const options = { cwd: root, timeoutMs: readTimeoutMs(), ...decodingRunOptions('other'), ignoreExternals: true };
   // 从副本根读取完整状态，包含已删除的目标，避免用一次无输出推断未生效。
-  const identity = await readNodeIdentity(svn, root, options);
+  let identity = await readNodeIdentity(svn, root, options);
   if (record.repositoryUuid && identity.repositoryUuid !== record.repositoryUuid) throw new Error('原仓库身份已变化');
   let status = await runStatus(svn, root, options);
-  if (status.entries.some((entry) => entry.wcLocked || entry.wcStatus === 'incomplete')) {
+  if (request?.cleanupRequested || status.entries.some((entry) => entry.wcLocked || entry.wcStatus === 'incomplete')) {
     const repair = await vscode.window.showWarningMessage(
       '工作副本有残留锁或未完成状态。确认外部 SVN 进程已退出后，可以在当前恢复操作中执行普通清理。',
       { modal: true }, '清理后重新回扫');
     if (repair !== '清理后重新回扫') return false;
     await runOrThrow(svn, ['cleanup', '--', escapePeg(root)], options);
     status = await runStatus(svn, root, options);
+    // 普通清理只能解除锁。旧记录未保存目标版本，补完必须单独确认 HEAD。
+    const incomplete = status.entries.filter((entry) => entry.wcStatus === 'incomplete');
+    if (kindOf(record) === 'update' && incomplete.length && !status.entries.some((entry) => entry.wcLocked)
+        && incomplete.every((entry) => targets.some((target) => within(target, resolve(root, entry.path))))) {
+      const resume = '更新至 HEAD 并回扫';
+      const choice = await vscode.window.showWarningMessage(
+        '清理后仍有 ' + incomplete.length + ' 个不完整节点。是否将原更新范围更新至最新版本？',
+        { modal: true, detail: '可能合入新变更或产生冲突，不更新外部副本。取消将保留写入限制。' }, resume);
+      if (choice !== resume) return false;
+      const args = ['update', '--non-interactive', '--ignore-externals', '-r', 'HEAD', '--', ...targets.map(escapePeg)];
+      const result = await runOrThrow(svn, args, {
+        cwd: root, timeoutMs: readTimeoutMs(), ...decodingRunOptions('update'),
+        ...authRunOptions(authScopeOfUrl(identity.url), undefined, 'update'),
+        onExit: logCommand(svn, args, root, 'update'),
+      });
+      logLine(result.stdout.trimEnd(), 'update');
+      identity = await readNodeIdentity(svn, root, options);
+      status = await runStatus(svn, root, options);
+    }
     if (status.entries.some((entry) => entry.wcLocked || entry.wcStatus === 'incomplete')) {
       throw new Error('清理后仍有未完成状态，写入限制仍保留');
     }

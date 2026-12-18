@@ -18,6 +18,7 @@ import { openConflictTarget } from '../../commands/conflicts';
 import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
 import { performUpdatePaths } from '../../commands/update';
 import { decodingRunOptions, logCommand, logLine, showOutput } from '../../output';
+import { failureText } from '../../errorGuide';
 import { strings } from '../../i18n';
 import { createPanel, type PanelHandle } from '../host';
 import type { Intent } from '../protocol';
@@ -60,7 +61,7 @@ function summarize(paths: string[], scope: string): string {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return failureText(error);
 }
 
 function svnOptions(signal?: AbortSignal, scope?: AuthScope, wcRoot?: string) {
@@ -189,8 +190,9 @@ class DepthPanel {
     try {
       await work();
     } catch (error) {
-      this.notice = { id: 'depth-error', title: '无法完成操作', detail: errorText(error), level: 'error' };
-      logLine(errorText(error), 'other');
+      this.notice = { id: 'depth-error', title: '无法完成操作', detail: errorText(error), level: 'error', preformatted: true };
+      // Output 保留原始完整错误；failureText 只用于横幅摘要 + 原始首行。
+      logLine(error instanceof Error ? error.message : String(error), 'other');
     } finally {
       this.busy = false;
       this.readingInitialRemote = false;

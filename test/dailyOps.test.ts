@@ -200,23 +200,19 @@ describe('真实 SVN 执行链路（本地 file:// 临时仓库）', () => {
     expect(log).toContain('(from /move.txt:');
   });
 
-  it('listVersionedSubtree 只列文件行；目录不存在时返回空清单', async () => {
+  it('listVersionedSubtree 只列文件；目录读取失败不能视为空目录', async () => {
     const subtree = await listVersionedSubtree('svn', wc, 'tree', {});
     expect(subtree).toEqual(expect.arrayContaining(['g.txt', 'inner/f.txt']));
     expect(subtree.every((line) => !line.endsWith('/'))).toBe(true);
-    expect(await listVersionedSubtree('svn', wc, 'no-such-dir', {})).toEqual([]);
+    await expect(listVersionedSubtree('svn', wc, 'no-such-dir', {})).rejects.toThrow();
   });
 
   it('listVersionedSubtree 保留首尾空格文件名原值（确认框展示不失真）', async () => {
-    // svn list 对含首尾空格的文件名原样输出且不包裹引号：解析必须保留
-    // 原值，否则删除确认框展示的子树清单与真实文件名不一致。
     const padded = ' padded .txt ';
     writeFile(`tree/${padded}`, 'v1\n');
     execFileSync('svn', ['add', '-q', '--parents', `tree/${padded}`], { cwd: wc });
     execFileSync('svn', ['commit', '-q', '-m', 'add padded names'], { cwd: wc });
-    // commit 只提升被提交条目的 BASE，父目录 tree 的 BASE 仍落后；list 按
-    // 工作副本 BASE 解析，须先 update 同步，否则新文件不进清单。
-    execFileSync('svn', ['update', '-q'], { cwd: wc });
+    // 不做 update：新文件比父目录的 BASE 更新。
     const subtree = await listVersionedSubtree('svn', wc, 'tree', {});
     expect(subtree).toContain(padded);
     // 防恒真：确有行保留着首尾空格（未被 trim 归一）。

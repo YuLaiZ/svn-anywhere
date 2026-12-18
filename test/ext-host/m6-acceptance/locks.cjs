@@ -1103,6 +1103,9 @@ module.exports = async function (ctx) {
         ctx.check(cleared.rc === 0, `无凭据缓存场景：清理上一轮留下的远端锁失败：${cleared.stderr.trim()}`);
       }
       fs.rmSync(cacheEntryOf(urls.restricted), { force: true });
+      // 阶段 1 会话缓存按 `scheme://host:port` 保留已验证凭据；先显式清空，
+      // 才能从「首次认证弹一次」开始核对后续同源操作命中缓存。
+      await ctx.clearSessionCredentials();
       const entriesBefore = plainEntries();
       let promptTotal = 0;
       let stepsDone = false;
@@ -1139,15 +1142,13 @@ module.exports = async function (ctx) {
         const nocacheComment = '无凭据缓存：面板加锁';
         await send({ kind: 'syncInput', fieldId: COMMENT_FIELD, value: nocacheComment });
         window.clear();
-        enqueuePrompts(3);
         const nocacheLockBusy = await act('lockFile');
-        promptTotal += 3;
         await waitNotice(NOTICE.locked, `无凭据缓存：加锁后没有出现「${NOTICE.locked}」横幅`);
         ctx.check(errorDetail() === '', `无凭据缓存：加锁出现错误横幅：${errorDetail()}`);
-        const lockValues = checkPrompts('无凭据缓存下加锁', 3);
+        const lockValues = checkPrompts('无凭据缓存下加锁', 0);
         ctx.check(
-          lockValues.every((value) => value === accounts.rw.user),
-          `无凭据缓存：加锁的三次补录都在选中查询那次补录之后，用户名输入框应全部预填可写账号：${JSON.stringify(lockValues)}`,
+          lockValues.length === 0,
+          `无凭据缓存：加锁不应再弹出补录，选中查询写入的会话缓存应直接命中：${JSON.stringify(lockValues)}`,
         );
         const nocacheLockedRow = rowOf(NOCACHE_FILE);
         ctx.check(
@@ -1169,19 +1170,17 @@ module.exports = async function (ctx) {
         await assertNoRecords('无凭据缓存的加锁后');
         ctx.check(state().writeLocked !== true, '无凭据缓存：加锁后面板不应处于写入受限');
         await settle('无凭据缓存的加锁');
-        ctx.step('无凭据缓存：加锁弹出三次补录（派发前读取、加锁命令、成功后重读），补录后已加锁，远端 XML 的锁由可写账号持有', `${nocacheLockBusy}；交互=${methodTrace()}`);
+        ctx.step('无凭据缓存：选中查询首次补录后，加锁的派发前读取、加锁命令与成功后重读都命中会话缓存（零补录），远端 XML 的锁由可写账号持有', `${nocacheLockBusy}；交互=${methodTrace()}`);
 
         /* ---- d. 普通解锁：派发前读取、解锁命令、成功后的重读各弹一次 ---- */
         window.clear();
-        enqueuePrompts(3);
         const nocacheUnlockBusy = await act('unlockFile');
-        promptTotal += 3;
         await waitNotice(NOTICE.unlocked, `无凭据缓存：解锁后没有出现「${NOTICE.unlocked}」横幅`);
         ctx.check(errorDetail() === '', `无凭据缓存：解锁出现错误横幅：${errorDetail()}`);
-        const unlockValues = checkPrompts('无凭据缓存下普通解锁', 3);
+        const unlockValues = checkPrompts('无凭据缓存下普通解锁', 0);
         ctx.check(
-          unlockValues.every((value) => value === accounts.rw.user),
-          `无凭据缓存：解锁的三次补录，用户名输入框应全部预填可写账号：${JSON.stringify(unlockValues)}`,
+          unlockValues.length === 0,
+          `无凭据缓存：普通解锁不应再弹出补录，选中查询写入的会话缓存应直接命中：${JSON.stringify(unlockValues)}`,
         );
         const nocacheUnlockedRow = rowOf(NOCACHE_FILE);
         ctx.check(
@@ -1193,7 +1192,7 @@ module.exports = async function (ctx) {
         await assertNoRecords('无凭据缓存的解锁后');
         ctx.check(state().writeLocked !== true, '无凭据缓存：解锁后面板不应处于写入受限');
         await settle('无凭据缓存的解锁');
-        ctx.step('无凭据缓存：普通解锁弹出三次补录（派发前读取、解锁命令、成功后重读），补录后已解锁，远端与本地令牌都清掉', `${nocacheUnlockBusy}；交互=${methodTrace()}`);
+        ctx.step('无凭据缓存：普通解锁的派发前读取、解锁命令与成功后重读都命中会话缓存（零补录），远端与本地令牌都清掉', `${nocacheUnlockBusy}；交互=${methodTrace()}`);
         stepsDone = true;
       } finally {
         /* ---- e. 收尾：远端锁清掉，补录的凭据没有落盘 ---- */
@@ -1208,7 +1207,7 @@ module.exports = async function (ctx) {
         );
         // 步骤没有走完时保留原始失败，不登记这条通过项。
         if (stepsDone) {
-          ctx.step(`无凭据缓存：选中查询、加锁、解锁共补录 ${promptTotal} 次，补录的凭据没有写进隔离 HOME 的明文缓存`, `svn.simple 条目 ${entriesBefore.length} → ${plainEntries().length}`);
+          ctx.step(`无凭据缓存：选中查询补录 ${promptTotal} 次，加锁与解锁都命中会话缓存；补录的凭据没有写进隔离 HOME 的明文缓存`, `svn.simple 条目 ${entriesBefore.length} → ${plainEntries().length}`);
         }
       }
     }

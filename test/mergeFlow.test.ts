@@ -1409,6 +1409,54 @@ describe('合并面板：确认流程的面板关闭', () => {
   }, 30000);
 });
 
+describe('合并面板：错误横幅复用中文摘要', () => {
+  async function openAndFailReload(err: unknown): Promise<FakePanel> {
+    const panel = await openPanel();
+    vi.mocked(readNodeIdentity).mockRejectedValueOnce(err);
+    panel.sendIntent({ kind: 'refresh' });
+    await waitForFrame(panel, t.identityFailed.split('{message}')[0] ?? t.identityFailed);
+    return panel;
+  }
+
+  it('重读身份失败的可分类 SvnError 在模板中显示摘要加原始错误两行', async () => {
+    const err = new SvnError({
+      message: 'svn: E155004: Working copy locked',
+      stderr: 'svn: E155004: Working copy locked',
+      code: 'E155004',
+      command: ['svn', 'info', wc],
+    });
+    const summary = format(strings.error.summaries.locked, { code: 'E155004' });
+    const original = format(strings.error.originalLine, { message: 'svn: E155004: Working copy locked' });
+    const expected = format(t.identityFailed, { message: `${summary}\n${original}` });
+    const panel = await openAndFailReload(err);
+    expect(panel.lastRender()!.html).toContain(`<pre>${expected}</pre>`);
+  });
+
+  it('重读身份失败的多行 stderr：模板保留摘要与全部原始链行（不再只剩首行）', async () => {
+    const stderrText = 'svn: E170013: Unable to connect to a repository\nsvn: E175013: access to /repo forbidden';
+    const err = new SvnError({
+      message: stderrText,
+      stderr: stderrText,
+      code: 'E170013',
+      command: ['svn', 'info', wc],
+    });
+    const summary = format(strings.error.summaries.permission, { code: 'E175013' });
+    const original = format(strings.error.originalLine, { message: stderrText });
+    const expected = format(t.identityFailed, { message: `${summary}\n${original}` });
+    const panel = await openAndFailReload(err);
+    expect(panel.lastRender()!.html).toContain(`<pre>${expected}</pre>`);
+    expect(panel.lastRender()!.html).toContain('svn: E175013: access to /repo forbidden');
+  });
+
+  it('重读身份失败的普通 Error 保持模板内原始 message', async () => {
+    const expected = format(t.identityFailed, { message: '普通失败' });
+    const panel = await openAndFailReload(new Error('普通失败'));
+    const html = panel.lastRender()!.html;
+    expect(html).toContain(`<pre>${expected}</pre>`);
+    expect(html).not.toContain(strings.error.originalLine.replace('{message}', ''));
+  });
+});
+
 describe('合并面板：重新读取与预览读取期间的面板关闭与目标切换', () => {
   /**
    * 挂起「重新读取」的身份读取（装上替身后的第一次调用即重读）：放行后返回

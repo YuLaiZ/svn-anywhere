@@ -287,10 +287,14 @@ describe('render：P1 树形与提交面板片段', () => {
     expect(html).not.toContain('<div class="banners">');
   });
 
-  it('unknown 写锁定：折叠按钮、提交、关闭、筛选全部禁用', () => {
+  it('unknown 写锁定：折叠按钮、提交、关闭、筛选与分组折叠/切片按钮全部禁用', () => {
     const state = listState(treeRows(), {
       viewMode: 'tree',
-      groups: [{ id: 'local', label: '本地变更' }],
+      groups: [{
+        id: 'local', label: '本地变更',
+        totalCount: 3, eligibleCount: 3, selectedCount: 1,
+        more: { remaining: 1, nextSize: 1 },
+      }],
     });
     state.writeLocked = true;
     state.footer = {
@@ -302,6 +306,9 @@ describe('render：P1 树形与提交面板片段', () => {
     expect(html).toMatch(/data-nav-key="local\|src"[^>]*disabled/);
     expect(html).toMatch(/data-intent="setFilter"[^>]*disabled/);
     expect(html).toMatch(/data-intent="submit"[^>]*disabled/);
+    expect(html).toMatch(/data-intent="toggleGroupFold"[^>]*disabled/);
+    expect(html).toMatch(/data-intent="showMoreGroup"[^>]*disabled/);
+    expect(html).toMatch(/data-intent="showAllGroup"[^>]*disabled/);
   });
 
   it('选择工具条渲染已选计数与动作链接', () => {
@@ -2493,5 +2500,152 @@ describe('render：文件锁面板（表格选中、详情动作与放行表）'
     expect(allowedActions(gates.writeLocked).sort()).toEqual(['closePanel', 'dismissBanner', 'refresh', 'selectLockFile', 'syncInput']);
     // busy 行不放行 refresh（重读会与在途命令交错）。
     expect(allowedActions(gates.busy)).not.toContain('refresh');
+  });
+});
+
+describe('render：分组折叠与单组切片（M7 3C-1）', () => {
+  const groupRows = (selected = 1): RowSpec[] =>
+    Array.from({ length: 2 }, (_, i) => ({
+      id: `f${i}.ts`,
+      group: 'local',
+      cells: { path: `f${i}.ts`, status: 'modified' },
+      selected: i < selected,
+    }));
+
+  type GroupSpec = NonNullable<NonNullable<PanelState['list']>['groups']>[number];
+  const groupMeta = (patch: Partial<GroupSpec> = {}): GroupSpec[] => [
+    {
+      id: 'local',
+      label: '本地变更',
+      totalCount: 2,
+      eligibleCount: 2,
+      selectedCount: 1,
+      collapsed: false,
+      ...patch,
+    },
+  ];
+
+  it('组头不再用 label 包裹：复选框与折叠按钮是独立元素且 data-group-id 正确', () => {
+    const html = render(listState(groupRows(), {
+      viewMode: 'list',
+      groups: groupMeta(),
+    }));
+    expect(html).not.toContain('<label><input type="checkbox" data-intent="toggleGroup"');
+    expect(html).toContain('data-intent="toggleGroup" data-group-id="local"');
+    expect(html).toContain('data-focus="group-local"');
+    expect(html).toContain('<button type="button" class="group-toggle"');
+    expect(html).toContain('data-intent="toggleGroupFold" data-group-id="local"');
+    expect(html).toContain('data-focus="group-fold-local"');
+    expect(html).toContain('aria-expanded="true"');
+    const foldLabel = format(strings.panel.groupFoldLabel, { label: '本地变更' });
+    expect(html).toContain(`aria-label="${foldLabel}"`);
+  });
+
+  it('折叠组只渲染组头（aria-expanded=false，无组内行），不渲染 empty 空态', () => {
+    const html = render(listState([], {
+      viewMode: 'list',
+      groups: groupMeta({ collapsed: true, totalCount: 3, eligibleCount: 3, selectedCount: 1 }),
+    }));
+    expect(html).toContain('class="list"');
+    expect(html).not.toContain('class="empty"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).not.toContain('data-intent="toggleRow"');
+  });
+
+  it('目录复选框用导航真实计数（不受切片影响）：前 200 已选 + 1 未选 → 半选「200 / 201」', () => {
+    const children = Array.from({ length: 200 }, (_, i) => ({
+      id: `a/b/c/f${i}.ts`,
+      group: 'local',
+      cells: { path: `a/b/c/f${i}.ts`, status: 'modified' },
+      selected: true,
+    }));
+    const html = render(listState([
+      { id: 'local|a', group: 'local', nav: { path: 'a', total: 201, eligible: 201, selected: 200 }, cells: {}, children },
+    ], {
+      viewMode: 'tree',
+      groups: [{ id: 'local', label: '本地变更', totalCount: 201 }],
+    }));
+    expect(html).toContain('200 / 201');
+    expect(html).toMatch(/data-node-id="local\|a"[^>]*data-indeterminate="1"/);
+    expect(html).not.toMatch(/data-node-id="local\|a"[^>]* checked/);
+  });
+
+  it('仅第 201 项已选（渲染子行全未选）：目录为半选而非未选', () => {
+    const children = Array.from({ length: 200 }, (_, i) => ({
+      id: `a/b/c/f${i}.ts`,
+      group: 'local',
+      cells: { path: `a/b/c/f${i}.ts`, status: 'modified' },
+      selected: false,
+    }));
+    const html = render(listState([
+      { id: 'local|a', group: 'local', nav: { path: 'a', total: 201, eligible: 201, selected: 1 }, cells: {}, children },
+    ], {
+      viewMode: 'tree',
+      groups: [{ id: 'local', label: '本地变更', totalCount: 201 }],
+    }));
+    expect(html).toContain('1 / 201');
+    expect(html).toMatch(/data-node-id="local\|a"[^>]*data-indeterminate="1"/);
+    expect(html).not.toMatch(/data-node-id="local\|a"[^>]* checked/);
+  });
+
+  it('组尾 more 两按钮：文案与 data-group-id/data-focus 正确', () => {
+    const html = render(listState(groupRows(), {
+      viewMode: 'list',
+      groups: groupMeta({ totalCount: 450, eligibleCount: 450, selectedCount: 2, more: { remaining: 250, nextSize: 200 } }),
+    }));
+    expect(html).toContain('data-intent="showMoreGroup" data-group-id="local"');
+    expect(html).toContain('data-focus="group-more-local"');
+    expect(html).toContain(format(strings.panel.groupShowMore, { next: '200', remaining: '250' }));
+    expect(html).toContain('data-intent="showAllGroup" data-group-id="local"');
+    expect(html).toContain('data-focus="group-all-local"');
+    expect(html).toContain(format(strings.panel.groupShowAll, { total: '450' }));
+  });
+
+  it('组头数量/全选/半选用真实计数，不受可见行片断限制', () => {
+    const html = render(listState(groupRows(), {
+      viewMode: 'list',
+      groups: groupMeta({ totalCount: 450, eligibleCount: 300, selectedCount: 100 }),
+    }));
+    expect(html).toContain(format(strings.panel.groupCountSelected, { count: '450', selected: '100' }));
+    // eligible=300、selected=100：既非全选也非空 → 半选标记。
+    expect(html).toMatch(/data-intent="toggleGroup" data-group-id="local"[^>]*data-indeterminate="1"/);
+  });
+
+  it('过滤后全空（groups totalCount 全 0 且无行）渲染 filterEmpty', () => {
+    const html = render(listState([], {
+      viewMode: 'list',
+      groups: [{ id: 'local', label: '本地变更', totalCount: 0 }],
+    }));
+    expect(html).toContain(strings.panel.filterEmptyTitle);
+    expect(html).toContain('data-intent="clearFilters"');
+  });
+
+  it('旧式 groups（无 totalCount）仍由 rows 派生组头计数与半选', () => {
+    const html = render(listState(groupRows(), {
+      viewMode: 'list',
+      groups: [{ id: 'local', label: '本地变更' }],
+    }));
+    expect(html).toContain(format(strings.panel.groupCountSelected, { count: '2', selected: '1' }));
+    expect(html).toMatch(/data-intent="toggleGroup" data-group-id="local"[^>]*data-indeterminate="1"/);
+  });
+
+  it('筛选汇总在有组真实计数时用 entryCount 与组 totalCount 之和', () => {
+    const html = render(listState(groupRows(), {
+      viewMode: 'list',
+      entryCount: 450,
+      groups: groupMeta({ totalCount: 300, eligibleCount: 300, selectedCount: 1 }),
+      filters: [
+        {
+          id: 'status',
+          cellKey: 'status',
+          value: 'modified',
+          options: [
+            { value: 'all', label: strings.panel.filterAll },
+            { value: 'modified', label: 'modified' },
+          ],
+        },
+      ],
+    }));
+    expect(html).toContain(format(strings.panel.showCount, { visible: '300', total: '450' }));
   });
 });

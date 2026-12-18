@@ -21,6 +21,7 @@ const vscodeMock = vi.hoisted(() => ({
   showOutputOnError: true,
   registered: [] as Array<{ id: string; handler: (uri?: unknown) => unknown; disposable: { disposed: boolean; dispose: () => void } }>,
   activeCommandIds: new Set<string>(),
+  executedCommands: [] as Array<[string, ...unknown[]]>,
 }));
 
 vi.mock('vscode', () => ({
@@ -49,8 +50,8 @@ vi.mock('vscode', () => ({
       vscodeMock.warning.push(message);
       return Promise.resolve(undefined);
     },
-    showErrorMessage: (message: string, item?: string) => {
-      vscodeMock.error.push([message, item]);
+    showErrorMessage: (message: string, ...items: string[]) => {
+      vscodeMock.error.push([message, ...items]);
       return Promise.resolve(vscodeMock.errorMessageResult);
     },
     showOpenDialog: () => {
@@ -67,7 +68,14 @@ vi.mock('vscode', () => ({
         key === 'showOutputOnError' ? vscodeMock.showOutputOnError : fallback,
     }),
   },
+  Uri: {
+    file: (fsPath: string) => ({ fsPath, scheme: 'file' }),
+  },
   commands: {
+    executeCommand: (id: string, ...rest: unknown[]) => {
+      vscodeMock.executedCommands.push([id, ...rest]);
+      return Promise.resolve(undefined);
+    },
     // 模拟真实 VSCode：重复注册同一命令 ID 抛 already exists，dispose 后可重新注册。
     registerCommand: (id: string, handler: (uri?: unknown) => unknown) => {
       if (vscodeMock.activeCommandIds.has(id)) {
@@ -160,6 +168,7 @@ beforeEach(() => {
   vscodeMock.showOutputOnError = true;
   vscodeMock.registered.length = 0;
   vscodeMock.activeCommandIds.clear();
+  vscodeMock.executedCommands.length = 0;
   context = { subscriptions: [] } as unknown as vscode.ExtensionContext;
   // macOS 的 tmpdir 是符号链接，findWorkingCopy 返回 realpath 后路径，这里同样解析。
   wcRoot = realpathSync(mkdtempSync(join(tmpdir(), 'svn-anywhere-cmd-')));
@@ -282,20 +291,22 @@ describe('registerCommand 统一错误处理', () => {
     expect(vscodeMock.error).toHaveLength(0);
   });
 
-  it('业务失败：弹首行摘要并附「显示输出」，完整 stderr 进输出频道，自动切输出面板', async () => {
+  it('可分类业务失败：弹「中文摘要 + 原始错误」两行并附「显示输出」，完整 stderr 进输出频道，自动切输出面板', async () => {
     const stderr = 'svn: E170001: 认证失败\n附加上下文行';
     registerCommand(context, 'svnAnywhere.commit', () => {
       throw new SvnError({ message: 'svn: E170001: 认证失败', command: ['commit'], stderr, code: 'E170001' });
     });
     await vscodeMock.registered[0]?.handler();
-    expect(vscodeMock.error).toEqual([['svn: E170001: 认证失败', strings.error.buttonShowOutput]]);
+    const expectedDialog = `${strings.error.summaries.auth.replace('{code}', 'E170001')}\n原始错误：svn: E170001: 认证失败`;
+    // 修复 2：auth 类「测试凭据」不要求 wcRoot（本用例错误无 cwd）。
+    expect(vscodeMock.error).toEqual([[expectedDialog, strings.error.buttonTestCredentials, strings.error.buttonShowOutput]]);
     const lines = channelLines().join('\n');
     expect(lines).toContain('svn: E170001: 认证失败');
     expect(lines).toContain('附加上下文行');
     expect(vscodeMock.channels.at(-1)?.shows).toEqual([true]);
   });
 
-  it('超长 stderr：频道只写一次完整 stderr，弹窗摘要为首行截短版', async () => {
+  it('超长 stderr：频道只写一次完整 stderr，弹窗保留中文摘要与原始错误首行', async () => {
     // 模拟 assertSuccess 的真实构造：message 与 stderr 各自经 tailText 截断，
     // 长输出下二者内容不再相等，去重不能依赖字符串比较。
     const stderr = `svn: E170001: 认证失败\n${'x'.repeat(200 * 1024)}\nsvn: E999999: 尾部唯一标记`;
@@ -314,15 +325,18 @@ describe('registerCommand 统一错误处理', () => {
     // 摘要行只是截短的首行：频道总量远小于「message 全文 + stderr」的重复堆积。
     const totalChars = lines.reduce((sum, l) => sum + l.length, 0);
     expect(totalChars).toBeLessThan(12 * 1024);
-    const expectedSummary = `…（前文已截断）${'x'.repeat(300 - '…（前文已截断）'.length)}…`;
-    expect(vscodeMock.error[0]?.[0]).toBe(expectedSummary);
+    // 新口径弹窗两行：中文摘要 + 原始错误首行（tailText 后 message 首行已是截断形态）。
+    const dialog = String(vscodeMock.error[0]?.[0]);
+    expect(dialog.split('\n')[0]).toBe(strings.error.summaries.auth.replace('{code}', 'E170001'));
+    expect(dialog.split('\n')[1]).toMatch(/^原始错误：…（前文已截断）x+…$/);
   });
 
   it('点击「显示输出」按钮后聚焦输出频道', async () => {
     vscodeMock.errorMessageResult = '显示输出';
     showCommandError(new SvnError({ message: 'svn: E155007: 出错', command: ['info'], code: 'E155007' }));
     await flushAsync();
-    expect(vscodeMock.error).toEqual([['svn: E155007: 出错', '显示输出']]);
+    const expectedDialog = `${strings.error.summaries.notWorkingCopy.replace('{code}', 'E155007')}\n原始错误：svn: E155007: 出错`;
+    expect(vscodeMock.error).toEqual([[expectedDialog, '显示输出']]);
     expect(vscodeMock.channels.at(-1)?.shows).toEqual([true, false]);
   });
 
@@ -431,5 +445,145 @@ describe('commandClearSessionCredentials', () => {
     } finally {
       resetAuthCache();
     }
+  });
+});
+
+describe('showCommandError 错误引导按钮', () => {
+  const setErrResult = (picked: string): void => {
+    vscodeMock.errorMessageResult = picked;
+  };
+
+  it('E155004 且 err.cwd 推导出 wcRoot：附「执行清理」，点击后派发 cleanup 命令，完整 stderr 仍进频道', async () => {
+    const stderr = 'svn: E155004: Working copy locked; try performing cleanup\n附加行';
+    const err = new SvnError({
+      message: 'svn: E155004: Working copy locked; try performing cleanup',
+      command: ['commit'],
+      cwd: wcRoot,
+      stderr,
+      code: 'E155004',
+    });
+    showCommandError(err, 'other');
+    const expectedDialog = `${strings.error.summaries.locked.replace('{code}', 'E155004')}\n原始错误：svn: E155004: Working copy locked; try performing cleanup`;
+    expect(vscodeMock.error[0]).toEqual([expectedDialog, strings.error.buttonCleanup, strings.error.buttonShowOutput]);
+    expect(channelLines().join('\n')).toContain('附加行');
+    setErrResult(strings.error.buttonCleanup);
+    showCommandError(err, 'other');
+    await flushAsync();
+    expect(vscodeMock.executedCommands).toEqual([
+      ['svnAnywhere.cleanup', { fsPath: wcRoot, scheme: 'file' }],
+    ]);
+  });
+
+  it('E155004 无 wcRoot：只附「显示输出」', () => {
+    showCommandError(new SvnError({ message: 'svn: E155004: locked', command: ['commit'], code: 'E155004' }));
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.locked.replace('{code}', 'E155004')}\n原始错误：svn: E155004: locked`,
+      strings.error.buttonShowOutput,
+    ]);
+  });
+
+  it('E155015 且 err.cwd 推导出 wcRoot：附「扫描冲突」，点击后派发 scanConflicts 命令', async () => {
+    const stderr = 'svn: E155015: Aborting commit: remains in conflict';
+    const err = new SvnError({ message: stderr, command: ['commit'], cwd: wcRoot, stderr, code: 'E155015' });
+    showCommandError(err, 'other');
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.conflict.replace('{code}', 'E155015')}\n原始错误：${stderr}`,
+      strings.error.buttonScanConflicts,
+      strings.error.buttonShowOutput,
+    ]);
+    setErrResult(strings.error.buttonScanConflicts);
+    showCommandError(err, 'other');
+    await flushAsync();
+    expect(vscodeMock.executedCommands).toEqual([
+      ['svnAnywhere.scanConflicts', { fsPath: wcRoot, scheme: 'file' }],
+    ]);
+  });
+
+  it('E175013 且 scope 命中会话凭据缓存：附「清除本次会话凭据」，点击后缓存清空并提示', async () => {
+    const scope = { scheme: 'http', host: 'example.com', port: 80 } as const;
+    const stderr = 'svn: E170013: Unable to connect\nsvn: E175013: access to /repo forbidden';
+    const err = new SvnError({ message: stderr, command: ['info'], stderr, code: 'E175013', authScope: scope });
+    setCachedCredentials(scope, { username: 'u', password: 'p' });
+    showCommandError(err, 'other');
+    expect(hasCachedCredentials(scope)).toBe(true);
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.permission.replace('{code}', 'E175013')}\n原始错误：svn: E170013: Unable to connect`,
+      strings.error.buttonClearCredentials,
+      strings.error.buttonShowOutput,
+    ]);
+    setErrResult(strings.error.buttonClearCredentials);
+    showCommandError(err, 'other');
+    await flushAsync();
+    expect(hasCachedCredentials(scope)).toBe(false);
+    expect(vscodeMock.information).toEqual([strings.auth.sessionCredentialsCleared]);
+    resetAuthCache();
+  });
+
+  it('E175013 无会话凭据缓存：不附清凭据按钮', () => {
+    const stderr = 'svn: E170013: Unable to connect\nsvn: E175013: access to /repo forbidden';
+    const err = new SvnError({
+      message: stderr,
+      command: ['info'],
+      stderr,
+      code: 'E175013',
+      authScope: { scheme: 'http', host: 'other.example.com', port: 80 } as const,
+    });
+    showCommandError(err, 'other');
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.permission.replace('{code}', 'E175013')}\n原始错误：svn: E170013: Unable to connect`,
+      strings.error.buttonShowOutput,
+    ]);
+  });
+
+  it('E170001 且 err.cwd 推导出 wcRoot：附「测试凭据」，点击后派发 testCredentials 命令', async () => {
+    const stderr = 'svn: E170001: Authentication failed';
+    const err = new SvnError({ message: stderr, command: ['commit'], cwd: wcRoot, stderr, code: 'E170001' });
+    showCommandError(err, 'other');
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.auth.replace('{code}', 'E170001')}\n原始错误：${stderr}`,
+      strings.error.buttonTestCredentials,
+      strings.error.buttonShowOutput,
+    ]);
+    setErrResult(strings.error.buttonTestCredentials);
+    showCommandError(err, 'other');
+    await flushAsync();
+    expect(vscodeMock.executedCommands).toEqual([
+      ['svnAnywhere.testCredentials', { fsPath: wcRoot, scheme: 'file' }],
+    ]);
+  });
+
+  it('svnmucc 启动 ENOENT：呈现 svnmucc 缺失摘要 + 「显示输出」，不落「找不到 svn」警告', () => {
+    const err = new SvnError({
+      message: '无法启动 svn（/usr/local/bin/svnmucc）：spawn svnmucc ENOENT',
+      command: ['rm', 'svn://host/repo'],
+      stderr: 'spawn svnmucc ENOENT',
+      code: 'ENOENT',
+    });
+    showCommandError(err, 'browse');
+    expect(vscodeMock.warning).toHaveLength(0);
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.svnmuccMissing.replace('{code}', 'ENOENT')}\n原始错误：无法启动 svn（/usr/local/bin/svnmucc）：spawn svnmucc ENOENT`,
+      strings.error.buttonShowOutput,
+    ]);
+  });
+
+  it('E170001 无 cwd（远端命令场景）：仍附「测试凭据」，点击后无 uri 参数派发', async () => {
+    const stderr = 'svn: E170001: Authentication failed';
+    const err = new SvnError({ message: stderr, command: ['info'], stderr, code: 'E170001' });
+    showCommandError(err, 'other');
+    expect(vscodeMock.error[0]).toEqual([
+      `${strings.error.summaries.auth.replace('{code}', 'E170001')}\n原始错误：${stderr}`,
+      strings.error.buttonTestCredentials,
+      strings.error.buttonShowOutput,
+    ]);
+    vscodeMock.errorMessageResult = strings.error.buttonTestCredentials;
+    showCommandError(err, 'other');
+    await flushAsync();
+    expect(vscodeMock.executedCommands).toEqual([['svnAnywhere.testCredentials']]);
+  });
+
+  it('未分类 SvnError 维持现状：单行首行摘要 + 「显示输出」', () => {
+    showCommandError(new SvnError({ message: 'svn: E160013: path not found', command: ['info'], code: 'E160013' }));
+    expect(vscodeMock.error[0]).toEqual(['svn: E160013: path not found', strings.error.buttonShowOutput]);
   });
 });

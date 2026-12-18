@@ -778,6 +778,9 @@ module.exports = async function (ctx) {
       /* ---- 测试失败后普通操作仍可走原有认证流程 ---- */
       fs.rmSync(authDir, { recursive: true, force: true });
       expectResult(await probe(urls.restricted), 'showWarningMessage', '凭据被拒绝或未提供', '清理缓存后再次探活');
+      // 阶段 1 会话缓存可能保留前序领域的同源凭据；先显式清空，再核对普通浏览
+      // 的首次认证补录与后续同源命令的缓存命中。
+      await ctx.clearSessionCredentials();
       let credentialPrompts = 0;
       const stubbedInputBox = vscode.window.showInputBox;
       vscode.window.showInputBox = (options) => {
@@ -796,8 +799,8 @@ module.exports = async function (ctx) {
         window.enqueue(urls.restricted);
         await vscode.commands.executeCommand('svnAnywhere.browseRepository');
         await ctx.panel.wait('browse', (state) => !!state && state.busy === false && (state.lazyTree || {}).rows !== undefined && state.lazyTree.rows.length > 0, '凭据检查失败后浏览仓库没有打开');
-        ctx.check(credentialPrompts >= 2, `浏览受限仓库时没有走凭据补录（弹窗次数 ${credentialPrompts}）`);
-        ctx.step('凭据检查失败后普通操作仍可走原有的认证补录流程', `补录弹窗 ${credentialPrompts} 次，仓库浏览正常打开`);
+        ctx.check(credentialPrompts === 2, `浏览受限仓库应恰好弹出一次首次凭据补录（用户名与密码两个输入框），后续同源读取命中会话缓存（实际输入框 ${credentialPrompts} 次）`);
+        ctx.step('凭据检查失败后普通操作仍可走首次认证补录；同会话同作用域的后续读取命中会话缓存', `首次补录输入框 ${credentialPrompts} 次，仓库浏览正常打开`);
       } finally {
         vscode.window.showInputBox = stubbedInputBox;
       }
@@ -811,10 +814,10 @@ module.exports = async function (ctx) {
     }
   }
 
-  /* ================================ A8 无凭据缓存下的切换 ================================ */
+  /* ================= A8 无会话缓存下的切换（首次补录 + 缓存命中） ================= */
 
-  // 受限仓库（HTTPv2）下隔离 HOME 没有凭据缓存：切换命令在确认前读取目标节点、
-  // 派发 svn switch 是两条远端命令，都先认证失败、各弹一次补录。
+  // 受限仓库（HTTPv2）下隔离 HOME 没有凭据缓存；先清空阶段 1 的会话内存缓存：
+  // 确认前读取目标节点首次认证并弹一次补录，派发 svn switch 同源命中缓存。
   if (typeof urls.restricted !== 'string' || urls.restricted === '' || !accounts.rw.user || !accounts.rw.pass) {
     ctx.skip('无凭据缓存下的切换', '未提供 SVN_ANYWHERE_ACCEPTANCE_RESTRICTED 地址或可写账号环境变量');
   } else {
@@ -862,29 +865,29 @@ module.exports = async function (ctx) {
         ctx.check(!!realmMatch, `无凭据缓存下切换的地址无法解析出协议、主机与端口：${origin}`);
         fs.rmSync(path.join(ctx.isolatedHome, '.subversion', 'auth', 'svn.simple',
           require('node:crypto').createHash('md5').update(`<${realmMatch[1]}://${realmMatch[2]}:${realmMatch[3]}> SVN Test`).digest('hex')), { force: true });
+        await ctx.clearSessionCredentials();
 
         // 交互按实际先后排队：输入目标 → 读取目标节点时补录 → 模态确认 →
-        // 派发 svn switch 时补录 → 完成提示。
+        // 派发 svn switch 命中会话缓存 → 完成提示。
         window.clear();
         window.enqueue(`^/branches/${SWITCH_BRANCH}`);
         window.enqueue({ text: accounts.rw.user }, { text: accounts.rw.pass });
         window.enqueue({ item: CONFIRM_SWITCH });
-        window.enqueue({ text: accounts.rw.user }, { text: accounts.rw.pass });
         window.enqueue(undefined);
         await runSwitch(nocacheWc);
         ctx.check(
           JSON.stringify(methods()) === JSON.stringify([
-            'showInputBox', 'showInputBox', 'showInputBox', 'showWarningMessage', 'showInputBox', 'showInputBox', 'showInformationMessage',
+            'showInputBox', 'showInputBox', 'showInputBox', 'showWarningMessage', 'showInformationMessage',
           ]),
-          `无凭据缓存下切换的交互序列不符（读取目标节点与派发 svn switch 应各补录一次，共 2 次 4 个输入框）：${window.describe().join('；')}；副本=${JSON.stringify(localInfo(nocacheWc))}`,
+          `无凭据缓存下切换的交互序列不符（读取目标节点补录一次，派发 svn switch 命中会话缓存）：${window.describe().join('；')}；副本=${JSON.stringify(localInfo(nocacheWc))}`,
         );
         const inputBoxAt = (index) => window.calls[index].args[0];
         ctx.check(
           String(inputBoxAt(0).prompt).includes(beforeUrl) && inputBoxAt(0).password !== true,
           `无凭据缓存下切换：目标输入框的说明没有带出当前 URL ${beforeUrl}：${JSON.stringify(inputBoxAt(0).prompt)}`,
         );
-        // 第 1、2 个窗口调用是读取目标节点前的补录，第 4、5 个是派发 svn switch 前的补录。
-        for (const [index, where] of [[1, '读取目标节点'], [4, '派发 svn switch']]) {
+        // 第 2、3 个窗口调用是读取目标节点前的唯一一次补录。
+        for (const [index, where] of [[1, '读取目标节点']]) {
           ctx.check(
             !!inputBoxAt(index) && inputBoxAt(index).prompt === USERNAME_PROMPT && inputBoxAt(index).password !== true,
             `无凭据缓存下切换：${where}前应先弹用户名输入框（第 ${index + 1} 次窗口调用）：${JSON.stringify(inputBoxAt(index))}`,
@@ -902,8 +905,8 @@ module.exports = async function (ctx) {
         );
         ctx.check(!!nocacheConfirm.args[1] && nocacheConfirm.args[1].modal === true, '无凭据缓存下切换的确认不是模态框');
         ctx.check(
-          inputBoxAt(4).value === accounts.rw.user,
-          `无凭据缓存下切换：第二次补录的用户名输入框应预填上次输入的可写账号：${JSON.stringify(inputBoxAt(4).value)}`,
+          inputBoxAt(1).value === accounts.rw.user,
+          `无凭据缓存下切换：首次补录的用户名输入框应预填上次输入的可写账号：${JSON.stringify(inputBoxAt(1).value)}`,
         );
         ctx.check(
           messages('showInformationMessage')[0] === `已切换到 ${expectedBranchUrl}（r${branchRevision}）。外部定义未随切换更新。`,
@@ -923,7 +926,7 @@ module.exports = async function (ctx) {
           `无凭据缓存下切换前后副本的文件清单不一致（目标分支是 trunk 的复制）：${JSON.stringify(listFiles(nocacheWc))}`,
         );
         await assertNoRecords('无凭据缓存下的切换后');
-        ctx.step('无凭据缓存下切换：读取目标节点与派发 svn switch 各弹出一次补录，带可写账号重试后副本 URL 与 revision 对应目标分支', `${afterNocache.url} r${afterNocache.revision}；交互=${methods().join(' → ')}`);
+        ctx.step('无凭据缓存下切换：读取目标节点弹出一次补录，派发 svn switch 命中会话缓存，副本 URL 与 revision 对应目标分支', `${afterNocache.url} r${afterNocache.revision}；交互=${methods().join(' → ')}`);
       } finally {
         const removed = removeBranch();
         ctx.check(removed.rc === 0, `收尾删除临时分支 ${SWITCH_BRANCH} 失败：${removed.stderr.trim()}`);

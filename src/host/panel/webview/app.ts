@@ -215,6 +215,12 @@ export function mountPanel(doc: Document, api: WebviewApi): PanelApp {
       return;
     }
     switch (intent) {
+      case 'toggleGroupFold':
+      case 'showMoreGroup':
+      case 'showAllGroup':
+        // 分组折叠/切片按钮只带稳定组 ID；展开范围由宿主映射。
+        sendIntent({ kind: intent, groupId: holder.dataset.groupId ?? '' });
+        return;
       case 'toggleRow':
       case 'toggleGroup':
       case 'toggleTree':

@@ -88,6 +88,23 @@ describe('parseViewMessage', () => {
     }
   });
 
+  it('P1 分组折叠与切片意图：三个动作校验 groupId 并原样转发', () => {
+    const kinds = ['toggleGroupFold', 'showMoreGroup', 'showAllGroup'] as const;
+    for (const kind of kinds) {
+      const parsed = parseViewMessage(intentMessage({ intent: { kind, groupId: 'local' } }));
+      expect(parsed.ok).toBe(true);
+      if (parsed.ok) {
+        expect((parsed.message as IntentMessage).intent).toEqual({ kind, groupId: 'local' });
+      }
+    }
+  });
+
+  it('分组折叠与切片意图拒绝非法 groupId（缺失/非字符串/空串）', () => {
+    expect(parseViewMessage(intentMessage({ intent: { kind: 'toggleGroupFold' } })).ok).toBe(false);
+    expect(parseViewMessage(intentMessage({ intent: { kind: 'showMoreGroup', groupId: 42 } })).ok).toBe(false);
+    expect(parseViewMessage(intentMessage({ intent: { kind: 'showAllGroup', groupId: '' } })).ok).toBe(false);
+  });
+
   it('P2 意图：addRule/fillOriginName/saveIgnore/submitIgnore 无参放行，removeRule 校验 index', () => {
     for (const kind of ['addRule', 'fillOriginName', 'saveIgnore', 'submitIgnore']) {
       const parsed = parseViewMessage(intentMessage({ intent: { kind } }));

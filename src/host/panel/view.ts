@@ -1579,8 +1579,12 @@ function renderFilterBar(state: PanelState, locked: boolean): string {
     return `<label class="filter"><span>${escapeHtml(filterLabel(filter.id))}</span><select data-intent="setFilter" data-filter-id="${escapeHtml(filter.id)}" data-focus="filter-${escapeHtml(filter.id)}"${lockedDisabled(locked)}>${options}</select></label>`;
   });
   parts.push(...selects);
-  const totalLeaves = collectLeafRows(list.rows).length;
-  const visibleLeaves = visibleRows(list.rows, list.filters).length;
+  const totals = hasGroupTotals(list);
+  const groupTotal = totals
+    ? (list.groups ?? []).reduce((sum, group) => sum + (group.totalCount ?? 0), 0)
+    : 0;
+  const totalLeaves = totals ? (list.entryCount ?? groupTotal) : collectLeafRows(list.rows).length;
+  const visibleLeaves = totals ? groupTotal : visibleRows(list.rows, list.filters).length;
   const hasFilter = (list.filters ?? []).some((filter) => filter.value !== 'all');
   if (hasFilter) {
     parts.push(
@@ -1616,7 +1620,7 @@ function filterLabel(filterId: string): string {
 /** 选择工具条：全局已选计数（含筛选隐藏提示）+ 选择可见/清空/整组选择动作。 */
 function renderSelectionBar(state: PanelState, locked: boolean): string {
   const list = state.list;
-  if (!list?.selectionActions || list.rows.length === 0) {
+  if (!list?.selectionActions || (list.entryCount ?? list.rows.length) === 0) {
     return '';
   }
   const selection = list.selection;
@@ -1630,51 +1634,94 @@ function renderSelectionBar(state: PanelState, locked: boolean): string {
   return `<div class="selection-bar"><span>${escapeHtml(summary)}</span>${actions}</div>`;
 }
 
+/** 组真实计数是否可用：宿主按过滤结果给出了每组 totalCount（M7 3C-1 新路径）。 */
+function hasGroupTotals(list: ListSpec): boolean {
+  const groups = list.groups ?? [];
+  return groups.length > 0 && groups.every((group) => group.totalCount !== undefined);
+}
+
+function renderEmptyBlock(
+  empty: { title: string; detail?: string; action?: ActionSpec },
+): string {
+  const action = empty.action ? renderActionButton(empty.action, { intent: empty.action.id, argName: 'data-empty', argValue: '1', extraId: '' }) : '';
+  return `<div class="empty"><h3>${escapeHtml(empty.title)}</h3>${empty.detail ? `<p class="muted">${escapeHtml(empty.detail)}</p>` : ''}${action}</div>`;
+}
+
 function renderList(state: PanelState, locked: boolean): string {
   const list = state.list;
   if (!list) {
     return '';
   }
   const leaves = collectLeafRows(list.rows);
-  if (leaves.length === 0) {
-    const empty = list.empty;
-    const action = empty.action ? renderActionButton(empty.action, { intent: empty.action.id, argName: 'data-empty', argValue: '1', extraId: '' }) : '';
-    return `<div class="empty"><h3>${escapeHtml(empty.title)}</h3>${empty.detail ? `<p class="muted">${escapeHtml(empty.detail)}</p>` : ''}${action}</div>`;
+  const groups = list.groups ?? [];
+  const totals = hasGroupTotals(list);
+  if (!totals) {
+    // 旧路径（基座面板/夹具）：rows 空即空态，筛选后无可见行走筛选空态。
+    if (leaves.length === 0) {
+      return renderEmptyBlock(list.empty);
+    }
+    if (visibleRows(list.rows, list.filters).length === 0) {
+      return renderEmptyBlock(list.filterEmpty ?? { title: strings.panel.filterEmptyTitle });
+    }
+  } else if (groups.reduce((sum, group) => sum + (group.totalCount ?? 0), 0) === 0 && leaves.length === 0) {
+    // 新路径：组全量存在但过滤后计数全 0 → 筛选空态；全折叠（rows 空但计数>0）不空态。
+    return renderEmptyBlock(list.filterEmpty ?? { title: strings.panel.filterEmptyTitle });
   }
-  const visible = visibleRows(list.rows, list.filters);
-  if (visible.length === 0) {
-    const empty = list.filterEmpty ?? { title: strings.panel.filterEmptyTitle };
-    const action = empty.action ? renderActionButton(empty.action, { intent: empty.action.id, argName: 'data-empty', argValue: '1', extraId: '' }) : '';
-    return `<div class="empty"><h3>${escapeHtml(empty.title)}</h3>${empty.detail ? `<p class="muted">${escapeHtml(empty.detail)}</p>` : ''}${action}</div>`;
-  }
-  const groups = list.groups ?? [{ id: '', label: '' }];
-  const body = groups
+  const rendered = groups.length > 0 ? groups : [{ id: '', label: '' }];
+  const body = rendered
     .map((group) => renderGroup(list, group.id, group.label, locked))
     .filter((chunk) => chunk !== '')
     .join('');
   return `<div class="list" data-focus="list" data-scroll-key="list" role="list">${body}</div>`;
 }
 
-/** 渲染一个分组：组头（派生半选态）+ 组内行（树形嵌套或平铺）。 */
+/**
+ * 渲染一个分组：组头（折叠时只渲染组头）+ 组内行（树形嵌套或平铺）
+ * + 组尾切片动作。组元数据带 totalCount 时计数/全选/半选用宿主按过滤
+ * 结果算出的真实值（不受折叠/切片影响）；缺省时维持从 rows+filters 派生。
+ */
 function renderGroup(list: ListSpec, groupId: string, groupLabel: string, locked: boolean): string {
   const tree = list.viewMode !== 'list';
+  const meta = (list.groups ?? []).find((group) => group.id === groupId);
+  const hasTotals = meta?.totalCount !== undefined;
   const rows = tree
     ? list.rows.filter((row) => groupMatches(row, groupId))
     : collectLeafRows(list.rows.filter((row) => groupMatches(row, groupId)));
-  if (rows.length === 0) {
+  if (!hasTotals && rows.length === 0) {
     return '';
   }
-  const visibleInGroup = visibleRows(list.rows, list.filters).filter((row) => row.group === groupId);
-  const eligible = visibleInGroup.filter((row) => !row.disabled);
-  const selectedCount = eligible.filter((row) => row.selected).length;
+  let counts: { count: number; eligible: number; selected: number };
+  let collapsed = false;
+  if (hasTotals && meta) {
+    counts = {
+      count: meta.totalCount ?? 0,
+      eligible: meta.eligibleCount ?? 0,
+      selected: meta.selectedCount ?? 0,
+    };
+    collapsed = meta.collapsed ?? false;
+  } else {
+    const visibleInGroup = visibleRows(list.rows, list.filters).filter((row) => row.group === groupId);
+    const eligibleRows = visibleInGroup.filter((row) => !row.disabled);
+    counts = {
+      count: visibleInGroup.length,
+      eligible: eligibleRows.length,
+      selected: eligibleRows.filter((row) => row.selected).length,
+    };
+  }
   const head =
     groupId === '' && !groupLabel
       ? ''
-      : renderGroupHead(groupId, groupLabel, visibleInGroup.length, eligible, selectedCount, locked);
+      : renderGroupHead(groupId, groupLabel, counts, collapsed, locked);
+  if (collapsed) {
+    return head;
+  }
   const body = tree
     ? renderTreeNodes(rows, list.filters, 0, locked)
     : rows.map((row) => renderRow(row, locked, false, 0)).join('');
-  return head + body;
+  const more = hasTotals && meta?.more
+    ? renderGroupMore(groupId, meta.more, counts.count, locked)
+    : '';
+  return head + body + more;
 }
 
 function groupMatches(row: RowSpec, groupId: string): boolean {
@@ -1688,22 +1735,39 @@ function groupMatches(row: RowSpec, groupId: string): boolean {
 function renderGroupHead(
   groupId: string,
   label: string,
-  count: number,
-  eligible: RowSpec[],
-  selectedCount: number,
+  counts: { count: number; eligible: number; selected: number },
+  collapsed: boolean,
   locked: boolean,
 ): string {
-  const disabled = locked || eligible.length === 0;
-  const checked = eligible.length > 0 && selectedCount === eligible.length;
-  const indeterminate = selectedCount > 0 && selectedCount < eligible.length;
+  const disabled = locked || counts.eligible === 0;
+  const checked = counts.eligible > 0 && counts.selected === counts.eligible;
+  const indeterminate = counts.selected > 0 && counts.selected < counts.eligible;
   const selectLabel = format(strings.panel.groupSelectLabel, { label });
-  const countText = eligible.length
-    ? format(strings.panel.groupCountSelected, { count: String(count), selected: String(selectedCount) })
-    : format(strings.panel.groupCountViewOnly, { count: String(count) });
+  const countText = counts.eligible > 0
+    ? format(strings.panel.groupCountSelected, { count: String(counts.count), selected: String(counts.selected) })
+    : format(strings.panel.groupCountViewOnly, { count: String(counts.count) });
+  const foldLabel = format(strings.panel.groupFoldLabel, { label });
+  // 复选框与折叠按钮独立（不再用 label 包裹）：勾选与展开/折叠互不误触。
   return (
     `<div class="group-head">` +
-    `<label><input type="checkbox" data-intent="toggleGroup" data-group-id="${escapeHtml(groupId)}" data-focus="group-${escapeHtml(groupId)}" aria-label="${escapeHtml(selectLabel)}"${checked ? ' checked' : ''}${indeterminate ? ' data-indeterminate="1"' : ''}${lockedDisabled(disabled)}>` +
-    `<span>${escapeHtml(label)}</span></label><span class="num">${escapeHtml(countText)}</span></div>`
+    `<input type="checkbox" data-intent="toggleGroup" data-group-id="${escapeHtml(groupId)}" data-focus="group-${escapeHtml(groupId)}" aria-label="${escapeHtml(selectLabel)}"${checked ? ' checked' : ''}${indeterminate ? ' data-indeterminate="1"' : ''}${lockedDisabled(disabled)}>` +
+    `<button type="button" class="group-toggle" data-intent="toggleGroupFold" data-group-id="${escapeHtml(groupId)}" data-focus="group-fold-${escapeHtml(groupId)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${escapeHtml(foldLabel)}"${lockedDisabled(locked)}>${collapsed ? '▸' : '▾'}<span>${escapeHtml(label)}</span></button>` +
+    `<span class="num">${escapeHtml(countText)}</span></div>`
+  );
+}
+
+/** 组尾切片动作：分批「再显示」与一次展开整组；占用/写锁定时禁用。 */
+function renderGroupMore(
+  groupId: string,
+  more: { remaining: number; nextSize: number },
+  total: number,
+  locked: boolean,
+): string {
+  return (
+    `<div class="group-more">` +
+    `<button type="button" class="link" data-intent="showMoreGroup" data-group-id="${escapeHtml(groupId)}" data-focus="group-more-${escapeHtml(groupId)}"${lockedDisabled(locked)}>${escapeHtml(format(strings.panel.groupShowMore, { next: String(more.nextSize), remaining: String(more.remaining) }))}</button>` +
+    `<button type="button" class="link" data-intent="showAllGroup" data-group-id="${escapeHtml(groupId)}" data-focus="group-all-${escapeHtml(groupId)}"${lockedDisabled(locked)}>${escapeHtml(format(strings.panel.groupShowAll, { total: String(total) }))}</button>` +
+    `</div>`
   );
 }
 
@@ -1716,17 +1780,22 @@ function renderTreeNodes(rows: RowSpec[], filters: FilterSpec[] | undefined, lev
       if (visibleLeaves.length === 0) {
         continue;
       }
-      const eligible = visibleLeaves.filter((leaf) => !leaf.disabled);
-      const selectedCount = eligible.filter((leaf) => leaf.selected).length;
-      const checked = eligible.length > 0 && selectedCount === eligible.length;
-      const indeterminate = selectedCount > 0 && selectedCount < eligible.length;
+      // 宿主给出按完整筛选结果计算的导航计数时直接使用（不受切片影响，
+      // 与控制器 toggleTree 的完整目录操作范围一致）；缺省维持子行派生。
+      const eligibleCount = row.nav.eligible;
+      const selectedCount = row.nav.selected;
+      const derived = visibleLeaves.filter((leaf) => !leaf.disabled);
+      const effectiveEligible = eligibleCount ?? derived.length;
+      const effectiveSelected = selectedCount ?? derived.filter((leaf) => leaf.selected).length;
+      const checked = effectiveEligible > 0 && effectiveSelected === effectiveEligible;
+      const indeterminate = effectiveSelected > 0 && effectiveSelected < effectiveEligible;
       const selectLabel = format(strings.panel.treeSelectLabel, { path: row.nav.path });
       const foldLabel = format(strings.panel.treeFoldLabel, { path: row.nav.path });
-      const countText = `${selectedCount} / ${eligible.length}`;
+      const countText = `${effectiveSelected} / ${effectiveEligible}`;
       chunks.push(
         `<div class="tree-branch">` +
         `<div class="tree-folder" style="padding-left:${12 + level * 16}px">` +
-        `<input type="checkbox" data-intent="toggleTree" data-node-id="${escapeHtml(row.id)}" data-focus="tree-select-${escapeHtml(row.id)}" aria-label="${escapeHtml(selectLabel)}"${checked ? ' checked' : ''}${indeterminate ? ' data-indeterminate="1"' : ''}${lockedDisabled(locked || eligible.length === 0)}>` +
+        `<input type="checkbox" data-intent="toggleTree" data-node-id="${escapeHtml(row.id)}" data-focus="tree-select-${escapeHtml(row.id)}" aria-label="${escapeHtml(selectLabel)}"${checked ? ' checked' : ''}${indeterminate ? ' data-indeterminate="1"' : ''}${lockedDisabled(locked || effectiveEligible === 0)}>` +
         `<button type="button" class="tree-toggle" data-nav-key="${escapeHtml(row.id)}" data-focus="tree-fold-${escapeHtml(row.id)}" aria-label="${escapeHtml(foldLabel)}" aria-expanded="true"${lockedDisabled(locked)}>▾</button>` +
         `<span class="tree-name" title="${escapeHtml(row.nav.path)}">${escapeHtml(row.nav.path.split('/').pop() ?? row.nav.path)}</span>` +
         `<span class="muted">${escapeHtml(countText)}</span>` +

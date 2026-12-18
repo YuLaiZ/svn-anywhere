@@ -624,6 +624,17 @@ exports.run = async function run() {
     ctx.panel = makePanelDriver(ctx);
     /** 关闭本扩展当前打开的全部面板标签（领域模块核对「关闭后重开从现状读取」用）。 */
     ctx.closePanels = closeOurPanels;
+    /**
+     * 清空扩展宿主的会话内存凭据缓存（阶段 1 的 `svnAnywhere.clearSessionCredentials`）。
+     * 命令完成后的轻提示由窗口桩取消；再等一小段并清空记录，避免这条与场景无关的
+     * 交互进入后续断言。磁盘 `~/.subversion/auth` 不受影响。
+     */
+    ctx.clearSessionCredentials = async () => {
+      ctx.window.enqueue(undefined);
+      await ctx.vscode.commands.executeCommand('svnAnywhere.clearSessionCredentials');
+      await ctx.delay(50);
+      ctx.window.clear();
+    };
     ctx.step('扩展在真实宿主激活并暴露验收 API', `vscode ${vscode.version}`);
 
     // 3. svn 可用性自检 + 夹具 + 配置生效自检。

@@ -49,6 +49,7 @@ import { openConflictTarget } from '../../commands/conflicts';
 import { nodeKindOf } from '../../commands/dailyCommon';
 import { beginRecordedWrite, executeReviewedWrite } from '../../commands/reviewedWrite';
 import { resolveWorkingCopyTarget, type WcTarget } from '../../commands/target';
+import { failureDetail } from '../../errorGuide';
 import { confirmModal } from '../../ui/confirm';
 import { createMergePanelGates } from '../gates';
 import { createPanel, type PanelHandle } from '../host';
@@ -268,7 +269,7 @@ async function reloadIdentity(sessionId: string): Promise<void> {
     if (session !== s || !handle || handle.sessionId !== sessionId) {
       return;
     }
-    s.error = format(t.identityFailed, { message: err instanceof Error ? err.message : String(err) });
+    s.error = format(t.identityFailed, { message: failureDetail(err) });
     pushRenderFor(s, panel);
     showOutputOnError('merge');
     return;
@@ -444,7 +445,7 @@ function settlePreviewError(s: MergeSession, panel: PanelHandle, message: string
 }
 
 function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return failureDetail(err);
 }
 
 /** 合并命令的凭据补录选项（预览/复核/执行按来源 URL 注入）。 */

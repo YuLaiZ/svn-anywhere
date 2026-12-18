@@ -11,7 +11,9 @@ import type * as vscode from 'vscode';
 import { setOperationRegistryForTest, getOperationRegistry } from '../src/core/operations';
 import { disposeOutputChannel, resetOutputState, getOutputChannel } from '../src/host/output';
 import { format, strings } from '../src/host/i18n';
-import { createSvnLab, type SvnLab } from './helpers';
+import * as dailyOps from '../src/core/dailyOps';
+import { buildCommitArgs } from '../src/core/commit';
+import { createSvnLab, writeFile as writeFixture, type SvnLab } from './helpers';
 
 const vscodeMock = vi.hoisted(() => ({
   information: [] as string[],
@@ -229,6 +231,44 @@ describe('commandDelete（删除）', () => {
     await commandDelete(makeUri(join(wc, 'mod.txt')));
     expect(existsSync(join(wc, 'mod.txt'))).toBe(true);
     expect(svnCli(['status'])).not.toMatch(/^D\s+mod\.txt/m);
+  });
+
+  it('混合修订目录删除：三批提交后直接查看，列出全部 200 个文件且不写入', async () => {
+    const fixture = createSvnLab('svn-anywhere-mixed-delete-');
+    try {
+      const root = fixture.checkout('mixed');
+      const files = Array.from({ length: 200 }, (_, i) => 'a/b/file' + i);
+      for (const path of [...files, 'anchor']) writeFixture(root, path, 'x');
+      fixture.svn(['add', '-q', 'a', 'anchor'], root);
+      writeFixture(fixture.root, 'msg', 'batch');
+      const paths = ['a', 'anchor', 'a/b', ...files];
+      for (let i = 0; i < paths.length; i += 100) {
+        fixture.svn(buildCommitArgs(join(fixture.root, 'msg'), paths.slice(i, i + 100)), root);
+      }
+      expect(fixture.svn(['list', '-R', 'a/b'], root).trim().split('\n')).toHaveLength(97);
+      writeFixture(root, 'a/b/unversioned', 'skip');
+      vscodeMock.confirmResult = '查看清单并返回';
+      await commandDelete(makeUri(join(root, 'a')));
+      expect(vscodeMock.warning[0]).toContain('200 个文件');
+      const listed = channelText().split('\n').filter((line) => line.startsWith('· '));
+      expect(listed.sort()).toEqual(files.map((path) => '· ' + path).sort());
+      expect(fixture.svn(['status', '-q'], root)).toBe('');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('目录清单读取失败时不进入确认，也不删除', async () => {
+    const read = vi.spyOn(dailyOps, 'listVersionedSubtree').mockRejectedValueOnce(new Error('清单读取失败'));
+    try {
+      vscodeMock.confirmResult = strings.deleteOp.confirmButton;
+      await expect(commandDelete(makeUri(join(wc, 'tree')))).rejects.toThrow('清单读取失败');
+      expect(vscodeMock.warning).toHaveLength(0);
+      expect(existsSync(join(wc, 'tree/inner/f.txt'))).toBe(true);
+      expect(svnCli(['status', '-q', 'tree'])).toBe('');
+    } finally {
+      read.mockRestore();
+    }
   });
 
   it('目录删除：确认框枚举完整影响子树', async () => {
